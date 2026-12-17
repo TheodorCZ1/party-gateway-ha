@@ -785,3 +785,10 @@ def test_airplay_guest_named_from_mdns(gw):
         assert guest.name == "Theodors iPhone" and guest.device == "iPhone"
 
     asyncio.run(run())
+
+
+def test_requests_from_ha_host_are_not_merged(gw, monkeypatch):
+    monkeypatch.setattr(g, "HOST_IP", "192.168.0.186")
+    assert gw.guest_ip("192.168.0.186") == "" and gw.guest_ip("172.30.32.2") == ""
+    assert gw.guest_ip("192.168.2.21") == "192.168.2.21"
+    assert asyncio.run(gw.lookup_name("192.168.0.186")) == ""

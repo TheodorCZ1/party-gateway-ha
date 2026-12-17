@@ -37,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).parent / "vendor"))
 
 import matching as m  # noqa: E402
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 LOG = logging.getLogger("party_gateway")
 DATA = Path(os.environ.get("PG_DATA", "/data"))
 WEB_DIR = Path(__file__).parent / "web"
@@ -849,9 +849,16 @@ class Gateway:
     def target_label(self) -> str:
         return self.players.get(self.store.target, self.store.target)
 
+    @staticmethod
+    def guest_ip(ip: str) -> str:
+        """IP hosta, nebo "" když požadavek přišel ze samotného HA (ingress, proxy, Docker síť)."""
+        if not ip or ip == HOST_IP or ip.startswith(("127.", "172.30.", "::1")):
+            return ""
+        return ip
+
     async def lookup_name(self, ip: str) -> str:
         """Jméno zařízení podle IP přes mDNS (např. Theodors-iPhone.local → Theodors iPhone)."""
-        if not ip:
+        if not self.guest_ip(ip):
             return ""
         if ip in self.names:
             return self.names[ip]
@@ -1290,7 +1297,7 @@ def build_web(gw: Gateway) -> web.Application:
         track = Track(track_id, str(body.get("title", ""))[:200] or "Skladba", str(body.get("artist", ""))[:200],
                       str(body.get("album", ""))[:200], str(body.get("artwork", ""))[:400]
                       if str(body.get("artwork", "")).startswith("https://") else "")
-        ip = request.remote or ""
+        ip = gw.guest_ip(request.remote or "")
         device_name = await gw.lookup_name(ip)
         guest = gw.guest(request["gid"], channel="Web", ip=ip, person=name, device_name=device_name,
                          device=m.device_from_user_agent(request.headers.get("User-Agent", "")))

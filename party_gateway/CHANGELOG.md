@@ -1,5 +1,8 @@
 # Změny
 
+## 0.3.1
+- Požadavky ze samotného HA (ingress, proxy) se nespojují do jednoho hosta a nedostanou jméno Homebridge z mDNS.
+
 ## 0.3.0
 - TV přehled `/tv` (a panel Party v HA): živá fronta MA, kdo co přidal, zdroj, hosté podle zařízení, QR kód.
 - Požadavky se párují se skutečnou frontou Music Assistanta (`music_assistant.get_queue`).
