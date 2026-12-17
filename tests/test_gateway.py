@@ -379,7 +379,7 @@ def _resolver(tmp_path):
         return [g.Track("999", "Thunderstruck (Live)", "AC/DC"), g.Track("111", "Thunderstruck", "AC/DC")] \
             if "thunderstruck" in term.lower() else []
 
-    async def fetch_page(url):
+    async def fetch_page(url, *args):
         if "spotify.link" in url:
             return "https://open.spotify.com/track/57bg", ""
         if "open.spotify.com" in url:
@@ -416,3 +416,30 @@ def test_resolver_apple_and_unknown(tmp_path):
     assert asyncio.run(r.from_url("https://music.apple.com/cz/album/x/1?i=42"))[0].id == "42"
     with pytest.raises(RuntimeError):
         asyncio.run(r.from_url("https://example.com/nic"))
+
+
+def test_next_data_and_ranking():
+    page = ('<html><script id="__NEXT_DATA__" type="application/json">'
+            '{"props":{"pageProps":{"state":{"data":{"entity":{"type":"track","name":"Thunderstruck",'
+            '"artists":[{"name":"AC/DC","uri":"spotify:artist:x"}]}}}}}}</script></html>')
+    assert m.track_from_next_data(page) == ("Thunderstruck", "AC/DC")
+    assert m.track_from_next_data("<html></html>") == ("", "")
+    tracks = [g.Track("1", "Thunderstruck (Live)", "AC/DC"), g.Track("2", "Thunderstruck", "AC/DC")]
+    assert [t.id for t in m.rank_for_query(tracks, "acdc thunderstruck")] == ["2", "1"]
+    assert [t.id for t in m.rank_for_query(tracks, "thunderstruck live")] == ["1", "2"]
+
+
+def test_spotify_falls_back_to_embed(tmp_path):
+    r = _resolver(tmp_path)
+    embed = ('<script id="__NEXT_DATA__" type="application/json">'
+             '{"a":{"entity":{"name":"Thunderstruck","artists":[{"name":"AC/DC"}]}}}</script>')
+    seen = []
+
+    async def fetch_page(url, *args):
+        seen.append((url, args[0] if args else "browser"))
+        return url, embed if "/embed/" in url else "<html><title>Spotify</title></html>"
+
+    r._fetch_page = fetch_page
+    tracks = asyncio.run(r.from_url("https://open.spotify.com/track/57bg"))
+    assert tracks[0].id == "111"
+    assert seen[0][1].startswith("facebookexternalhit") and "/embed/track/57bg" in seen[-1][0]

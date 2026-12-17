@@ -32,7 +32,7 @@ import paho.mqtt.client as mqtt
 
 import matching as m
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 LOG = logging.getLogger("party_gateway")
 DATA = Path(os.environ.get("PG_DATA", "/data"))
 WEB_DIR = Path(__file__).parent / "web"
@@ -47,6 +47,7 @@ ODESLI = "https://api.song.link/v1-alpha.1/links"
 ITUNES_SEARCH = "https://itunes.apple.com/search"
 ITUNES_LOOKUP = "https://itunes.apple.com/lookup"
 HTTP_TIMEOUT = aiohttp.ClientTimeout(total=15)
+CRAWLER_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
 BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
 
@@ -217,7 +218,7 @@ class Resolver:
             ITUNES_SEARCH,
             {"term": term, "media": "music", "entity": "song", "limit": limit, "country": self.cfg.storefront},
         )
-        tracks = [Track(**t) for t in m.itunes_to_tracks(data)]
+        tracks = m.rank_for_query([Track(**t) for t in m.itunes_to_tracks(data)], term)
         self.cache[key] = (time.time(), tracks)
         return tracks
 
@@ -251,9 +252,9 @@ class Resolver:
         params = {"url": url, "userCountry": self.cfg.storefront.upper(), "key": self.cfg.odesli_api_key}
         return await self._get_json(ODESLI, params)
 
-    async def _fetch_page(self, url: str) -> tuple[str, str]:
+    async def _fetch_page(self, url: str, user_agent: str = BROWSER_UA) -> tuple[str, str]:
         """Stáhne stránku (max 1 MB) a vrátí (konečná URL po přesměrování, HTML)."""
-        headers = {"User-Agent": BROWSER_UA, "Accept-Language": "cs,en;q=0.8"}
+        headers = {"User-Agent": user_agent, "Accept-Language": "cs,en;q=0.8"}
         async with self.session.get(url, headers=headers, timeout=HTTP_TIMEOUT, allow_redirects=True) as r:
             r.raise_for_status()
             raw = await r.content.read(1_000_000)
@@ -272,10 +273,33 @@ class Resolver:
         if kind == "soundcloud":
             data = await self._get_json("https://soundcloud.com/oembed", {"url": url, "format": "json"})
             return m.soundcloud_from_oembed(data)
+        if kind == "spotify":
+            return await self._spotify(value)
         if page is None:
             _, page = await self._fetch_page(url)
-        meta = m.parse_meta(page)
-        return m.spotify_from_meta(meta) if kind == "spotify" else m.generic_from_meta(meta)
+        return m.generic_from_meta(m.parse_meta(page))
+
+    async def _spotify(self, track_id: str) -> tuple[str, str]:
+        """Spotify dává metadata jen náhledovým robotům a do embed stránky; běžný prohlížeč dostane prázdnou stránku."""
+        for ua in (CRAWLER_UA, BROWSER_UA):
+            try:
+                _, page = await self._fetch_page(f"https://open.spotify.com/track/{track_id}", ua)
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                continue
+            title, artist = m.spotify_from_meta(m.parse_meta(page))
+            if title and artist:
+                return title, artist
+        try:
+            _, page = await self._fetch_page(f"https://open.spotify.com/embed/track/{track_id}")
+            title, artist = m.track_from_next_data(page)
+            if title:
+                return title, artist
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            pass
+        data = await self._get_json(
+            "https://open.spotify.com/oembed", {"url": f"https://open.spotify.com/track/{track_id}"}
+        )
+        return data.get("title", ""), ""
 
     async def _candidates(self, title: str, artist: str) -> list[Track]:
         """Výsledky hledání seřazené tak, že nejlepší shoda je první (zkusí i prohozené pořadí)."""

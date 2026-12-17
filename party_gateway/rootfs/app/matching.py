@@ -281,3 +281,54 @@ def generic_from_meta(meta: dict) -> tuple[str, str]:
                     return left.strip(), right.strip()
                 return right.strip(), left.strip()
     return title.strip(), artist.strip()
+
+
+def find_track_in_json(obj, depth: int = 0) -> tuple[str, str]:
+    """V JSONu stránky (např. Spotify embed __NEXT_DATA__) najde objekt s názvem a seznamem interpretů."""
+    if depth > 12:
+        return "", ""
+    if isinstance(obj, dict):
+        name = obj.get("name") or obj.get("title")
+        artists = obj.get("artists")
+        if isinstance(name, str) and isinstance(artists, list) and artists:
+            first = artists[0]
+            artist = first.get("name", "") if isinstance(first, dict) else str(first)
+            if artist:
+                return name, artist
+        values = obj.values()
+    elif isinstance(obj, list):
+        values = obj
+    else:
+        return "", ""
+    for value in values:
+        found = find_track_in_json(value, depth + 1)
+        if found[0]:
+            return found
+    return "", ""
+
+
+_NEXT_DATA = re.compile(r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.DOTALL)
+
+
+def track_from_next_data(page: str) -> tuple[str, str]:
+    """Název a interpret z bloku __NEXT_DATA__ (Spotify embed)."""
+    import json as _json
+
+    found = _NEXT_DATA.search(page or "")
+    if not found:
+        return "", ""
+    try:
+        return find_track_in_json(_json.loads(found.group(1)))
+    except ValueError:
+        return "", ""
+
+
+def rank_for_query(tracks: list, query: str) -> list:
+    """Studiové verze před live / remix / karaoke, pokud o ně host výslovně nežádal."""
+    asked = (query or "").lower()
+
+    def penalty(track) -> int:
+        title = (getattr(track, "title", None) or track.get("title", "")).lower()
+        return 1 if any(v in title and v not in asked for v in _VARIANTS) else 0
+
+    return sorted(tracks, key=penalty)
