@@ -32,7 +32,7 @@ import paho.mqtt.client as mqtt
 
 import matching as m
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 LOG = logging.getLogger("party_gateway")
 DATA = Path(os.environ.get("PG_DATA", "/data"))
 WEB_DIR = Path(__file__).parent / "web"
@@ -119,12 +119,14 @@ class Store:
         self.last_event = ""
         self.guests: dict[str, Guest] = {}
         self.recent: list[str] = []
+        self.own_names: list[str] = ["🎉 Party"]
         if path.exists():
             try:
                 raw = json.loads(path.read_text())
                 self.enabled = raw.get("enabled", True)
                 self.target = raw.get("target", self.target)
                 self.autoplay = raw.get("autoplay", True)
+                self.own_names = list(dict.fromkeys(["🎉 Party", *raw.get("own_names", [])]))
                 self.max_per_guest = int(raw.get("max_per_guest", self.max_per_guest))
                 self.total = int(raw.get("total", 0))
                 self.last_request = raw.get("last_request", "")
@@ -138,6 +140,7 @@ class Store:
             "enabled": self.enabled,
             "target": self.target,
             "autoplay": self.autoplay,
+            "own_names": self.own_names,
             "max_per_guest": self.max_per_guest,
             "total": self.total,
             "last_request": self.last_request,
@@ -506,7 +509,8 @@ class Gateway:
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
             LOG.warning("Seznam přehrávačů se nepodařilo načíst: %s", err)
             return
-        found = m.ma_players(states, exclude_names={self.cfg.party_name})
+        # vlastní přijímač (i pod dřívějšími jmény) není reproduktor
+        found = m.ma_players(states, exclude_names=set(self.store.own_names) | {self.cfg.party_name})
         if not found:
             return
         if self.store.target not in found:
@@ -957,6 +961,9 @@ async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = Config.load(DATA / "options.json")
     store = Store(DATA / "state.json", cfg)
+    if cfg.party_name not in store.own_names:
+        store.own_names.append(cfg.party_name)
+        store.save()
     loop = asyncio.get_running_loop()
     async with aiohttp.ClientSession(headers={"User-Agent": f"party-gateway/{VERSION}"}) as session:
         ha = HomeAssistant(session)

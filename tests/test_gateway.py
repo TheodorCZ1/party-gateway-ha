@@ -543,3 +543,15 @@ def test_airplay_guest_named_from_mdns(gw):
         assert guest.name == "Theodors iPhone"
 
     asyncio.run(run())
+
+
+def test_old_receiver_names_excluded(tmp_path):
+    cfg = g.Config(party_name="Party Platform Remix")
+    store = g.Store(tmp_path / "state.json", cfg)
+    store.own_names.append(cfg.party_name)
+    gateway = g.Gateway(cfg, store, FakeHA(), FakeResolver())
+    gateway.bus = FakeBus()
+    asyncio.run(gateway.refresh_players())
+    assert "media_player.party" not in gateway.players  # „🎉 Party“ = dřívější jméno přijímače
+    store.save()
+    assert "Party Platform Remix" in g.Store(tmp_path / "state.json", cfg).own_names
