@@ -1,5 +1,15 @@
 # Změny
 
+## 0.4.0
+- **Více reproduktorů:** místo výběru jednoho přehrávače přepínač „Reproduktor …“ pro každý přehrávač MA. Vybrané se spojí do skupiny (`media_player.join`), fronta je na hlavním; při vypnutí hlavního se fronta přesune (`music_assistant.transfer_queue`). Skupinu, kterou už má hlavní reproduktor v MA, převezme. Reproduktor, který vypadne a znovu naběhne, připojí zpět.
+- **AirPlay:** události čte z metadatové roury shairport-sync (zachované pořadí + pozice ve skladbě). Skladba rozehraná už při připojení k „Party“ (víc než 6 s) se nepřidá, TV jen ukáže, že je host připojený.
+- **Oprava:** nové AirPlay události rušily rozpracované zařazení (skladba skončila ve frontě bez záznamu, chyběla hláška).
+- **Odstup mezi skladbami:** skladba se neodmítne, počká a přidá se sama (TV „Čeká · za 24 s“). Odstup se nastavuje v HA (`Odstup mezi skladbami hosta`).
+- Opakované spuštění vlastní skladby (obnovení po pauze) už nepřidává řádky „Nepřidáno“.
+- Zdroj u AirPlay: „YouTube Music“ podle interpreta „… - Topic“ (přípona se před hledáním odstraní), jinak „AirPlay“ (dřív chybně „Apple Music“ u všeho).
+- Klasika: hledání i podle alba (skladatel místo interpreta).
+- TV: celé rozhraní se vejde i pod lištu prohlížeče (měřítko podle výšky), OK na ovladači = celá obrazovka, kurzor se skryje, čekající skladby a jasné důvody (Už ve frontě, Limit…).
+
 ## 0.3.2
 - Nově spuštěná skladba hraje od začátku (MA navazoval na dřívější pozici stejné skladby).
 - Přesnější hláška, když automatický start pustí dřívější skladbu z fronty.

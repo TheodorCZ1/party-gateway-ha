@@ -488,3 +488,78 @@ def big_artwork(url: str, size: int = 600) -> str:
     if not url:
         return ""
     return re.sub(r"/\d+x\d+(bb|cc|sr)?\.(jpg|png|webp)$", f"/{size}x{size}bb.jpg", url)
+
+
+def album_match(results: list[dict], title: str, album: str) -> dict | None:
+    """Stejný název skladby ze stejného alba (klasika, kde telefon místo interpreta posílá skladatele)."""
+    for cand in results:
+        if _title_score(norm(title), norm(cand.get("title", ""))) >= 0.9 and \
+                _jaccard(norm(album), norm(cand.get("album", ""))) >= 0.5:
+            return cand
+    return None
+
+
+def airplay_artist(artist: str) -> tuple[str, str]:
+    """(interpret bez přípony, zdroj) – YouTube Music posílá automatické kanály „Interpret - Topic“."""
+    a = (artist or "").strip()
+    for suffix in (" - Topic", " – Topic"):
+        if a.endswith(suffix):
+            return a[: -len(suffix)].strip(), "YouTube Music"
+    if a.endswith("VEVO") and " " not in a:
+        return a[:-4], "YouTube"
+    return a, "AirPlay"
+
+
+def progress_seconds(value: str, rate: int = 44100) -> float | None:
+    """Pozice ve skladbě z AirPlay „progress“ (RTP start/aktuální/konec)."""
+    try:
+        start, current, _end = (int(x) for x in (value or "").strip().split("/")[:3])
+    except ValueError:
+        return None
+    return ((current - start) & 0xFFFFFFFF) / rate
+
+
+_PIPE_ITEM = re.compile(
+    r"<item><type>([0-9a-f]{8})</type><code>([0-9a-f]{8})</code><length>(\d+)</length>"
+    r"(?:\s*<data encoding=\"base64\">\s*([^<]*?)\s*</data>)?\s*</item>",
+    re.S,
+)
+
+PIPE_CODES = {
+    ("core", "minm"): "title", ("core", "asar"): "artist", ("core", "asal"): "album",
+    ("core", "mper"): "track_id",
+    ("ssnc", "clip"): "client_ip", ("ssnc", "cdid"): "client_device_id", ("ssnc", "cmod"): "client_model",
+    ("ssnc", "snam"): "client_name", ("ssnc", "snua"): "user_agent",
+    ("ssnc", "abeg"): "active_start", ("ssnc", "aend"): "active_end",
+    ("ssnc", "pbeg"): "play_start", ("ssnc", "pend"): "play_end", ("ssnc", "pfls"): "play_flush",
+    ("ssnc", "prsm"): "play_resume", ("ssnc", "prgr"): "progress",
+    ("ssnc", "mdst"): "metadata_start", ("ssnc", "mden"): "metadata_end",
+}
+
+
+def parse_pipe(buffer: str) -> tuple[list[tuple[str, str]], str]:
+    """Rozparsuje proud z metadatové roury shairport-sync → ([(název, hodnota)], zbytek bufferu)."""
+    import base64
+
+    events = []
+    last = 0
+    for found in _PIPE_ITEM.finditer(buffer):
+        last = found.end()
+        try:
+            kind = bytes.fromhex(found.group(1)).decode("ascii")
+            code = bytes.fromhex(found.group(2)).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        name = PIPE_CODES.get((kind, code))
+        if not name:
+            continue
+        raw = base64.b64decode(found.group(4)) if found.group(4) else b""
+        if name == "track_id":
+            value = raw.hex().upper() if raw else ""
+        else:
+            value = raw.decode("utf-8", errors="replace")
+        events.append((name, value))
+    rest = buffer[last:]
+    if len(rest) > 200_000:  # rozbitý proud – zahodit
+        rest = rest[rest.rfind("<item>"):] if "<item>" in rest else ""
+    return events, rest

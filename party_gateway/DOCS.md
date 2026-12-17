@@ -10,8 +10,9 @@ Hosté posílají skladby ze svých telefonů do fronty Music Assistanta. Nikdo 
 Skladba se zařadí akcí `music_assistant.play_media` (`enqueue: add`) na konec fronty přehrávače vybraného v HA. Gateway si pamatuje, kdo ji poslal, z jakého zařízení a z jaké služby, a pomocí `music_assistant.get_queue` ji sleduje ve skutečné frontě (Ve frontě → Hraje → Odehráno / Přeskočeno / Odebráno).
 
 Pravidla:
-- Stejná skladba se odmítne jen tehdy, když ještě čeká ve frontě nebo právě hraje. Po dohrání (nebo po smazání fronty v MA) jde poslat znovu.
-- Opakované spuštění skladby přes AirPlay je nový pokus (stejná metadata během 8 s se berou jako jeden pokus). Odmítnutý pokus je vidět na TV i s důvodem.
+- Stejná skladba se odmítne jen tehdy, když ještě čeká ve frontě nebo právě hraje. Po dohrání (nebo po smazání fronty v MA) jde poslat znovu. Když si host znovu pustí vlastní skladbu (obnovení po pauze), nic nového nevznikne.
+- AirPlay: přidá se jen skladba spuštěná od začátku (nejvýš 6 s). Skladba, která hrála už při přepnutí na „🎉 Party“, se nepřidá.
+- Odstup mezi skladbami jednoho hosta (`Odstup mezi skladbami hosta`, výchozí z volby `cooldown_seconds`): další skladba počká a přidá se sama.
 - Když reproduktor stojí, gateway přehrávání spustí (přepínač *Automaticky spustit přehrávání*). Na dohrané frontě posune na další položku (`media_next_track`), aby MA nepouštěl celou frontu od začátku. Ručně pozastavenou party nespouští.
 
 ## TV přehled
@@ -46,6 +47,7 @@ AirPlay přijímač je klasický AirPlay 1 (kvůli souběhu s Music Assistantem 
 ## Omezení
 
 - Hledání páruje název + interpret; u neobvyklých verzí (live, remix) může vybrat jinou nahrávku. Když skladbu v Apple Music nenajde, předá MA hledání podle jména (prohledá i knihovnu na NASu).
-- Zdroj u AirPlay: „Apple Music“, když telefon pošle ID skladby z knihovny (aplikace Hudba), jinak jen „AirPlay“ – iOS název aplikace neposílá.
+- Zdroj u AirPlay: iOS název aplikace neposílá. „YouTube Music“ se pozná podle interpreta „… - Topic“, ostatní jsou „AirPlay“.
+- TV v prohlížeči Samsung: celou obrazovku zapne OK na ovladači (když to prohlížeč dovolí).
 - Pauzu z přijímače poslechne iOS jen u aplikací, které reagují na dálkové ovládání; jinak si host pauzne sám.
 - Převod odkazů čte veřejné stránky služeb – když služba změní stránku, odkazy z ní přestanou fungovat (hledání podle názvu funguje dál).
