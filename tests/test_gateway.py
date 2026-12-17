@@ -175,11 +175,9 @@ class FakeHA:
             self.ended = False
             self.player_state = "playing"
         elif service == "join":
-            if any(x in self.no_group for x in data["group_members"]):
-                self.last_error = "Player cannot be grouped"
-                return False
+            # jako MA: nespojitelný reproduktor tiše vynechá, služba skončí bez chyby
             ms = self.groups.setdefault(e, [])
-            ms += [x for x in data["group_members"] if x not in ms]
+            ms += [x for x in data["group_members"] if x not in ms and x not in self.no_group]
         elif service == "unjoin":
             for leader, ms in list(self.groups.items()):
                 if e in ms:

@@ -1,5 +1,8 @@
 # Změny
 
+## 0.4.1
+- Nespojitelný reproduktor se pozná podle skutečné skupiny (MA ho vynechá bez chyby), přepínač se vrátí na vypnuto.
+
 ## 0.4.0
 - **Více reproduktorů:** místo výběru jednoho přehrávače přepínač „Reproduktor …“ pro každý přehrávač MA. Vybrané se spojí do skupiny (`media_player.join`), fronta je na hlavním; při vypnutí hlavního se fronta přesune (`music_assistant.transfer_queue`). Skupinu, kterou už má hlavní reproduktor v MA, převezme. Reproduktor, který vypadne a znovu naběhne, připojí zpět.
 - **AirPlay:** události čte z metadatové roury shairport-sync (zachované pořadí + pozice ve skladbě). Skladba rozehraná už při připojení k „Party“ (víc než 6 s) se nepřidá, TV jen ukáže, že je host připojený.

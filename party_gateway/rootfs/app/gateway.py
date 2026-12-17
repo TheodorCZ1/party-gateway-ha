@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).parent / "vendor"))
 
 import matching as m  # noqa: E402
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 LOG = logging.getLogger("party_gateway")
 DATA = Path(os.environ.get("PG_DATA", "/data"))
 WEB_DIR = Path(__file__).parent / "web"
@@ -1017,12 +1017,17 @@ class Gateway:
                 await self.ha.call("media_player", "unjoin", {"entity_id": e})
         failed: list[str] = []
         to_join = [e for e in avail if e != leader and e not in current]
-        if to_join and not await self.ha.call("media_player", "join",
-                                              {"entity_id": leader, "group_members": to_join}):
-            # zjistit, který reproduktor se s hlavním spojit nedá (MA spojí jen stejný typ, např. AirPlay)
-            for e in to_join:
-                if not await self.ha.call("media_player", "join", {"entity_id": leader, "group_members": [e]}):
-                    failed.append(e)
+        if to_join:
+            await self.ha.call("media_player", "join", {"entity_id": leader, "group_members": to_join})
+            # MA nespojitelný reproduktor (jiný typ, např. Chromecast k AirPlay) tiše vynechá → ověřit
+            joined: list[str] = []
+            for _ in range(6):
+                await asyncio.sleep(0.5 * STEP)
+                st = await self.ha.state(leader) or {}
+                joined = (st.get("attributes") or {}).get("group_members") or []
+                if all(e in joined for e in to_join):
+                    break
+            failed = [e for e in to_join if e not in joined]
         self.store.target = leader
         self.store.targets = [e for e in wanted if e not in failed]
         self.store.save()
