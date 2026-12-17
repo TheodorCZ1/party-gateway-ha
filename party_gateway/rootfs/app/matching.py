@@ -516,7 +516,18 @@ def progress_seconds(value: str, rate: int = 44100) -> float | None:
         start, current, _end = (int(x) for x in (value or "").strip().split("/")[:3])
     except ValueError:
         return None
-    return ((current - start) & 0xFFFFFFFF) / rate
+    diff = (current - start) & 0xFFFFFFFF
+    if diff >= 0x80000000:
+        diff -= 0x100000000  # aktuální čas těsně před začátkem skladby (vyrovnávací paměť) = záporný
+    return diff / rate
+
+
+def progress_duration(value: str, rate: int = 44100) -> float | None:
+    try:
+        start, _current, end = (int(x) for x in (value or "").strip().split("/")[:3])
+    except ValueError:
+        return None
+    return ((end - start) & 0xFFFFFFFF) / rate
 
 
 _PIPE_ITEM = re.compile(

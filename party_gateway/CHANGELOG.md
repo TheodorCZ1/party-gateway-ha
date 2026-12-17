@@ -1,5 +1,9 @@
 # Změny
 
+## 0.4.2
+- Rozehraná skladba se přeskočí jen jako první skladba po připojení a jen při rozumné pozici (iOS posílá i nesmyslné hodnoty → 0.4.1 přeskakovala i nové skladby).
+- Telefon se pozastaví i po přeskočení, aby uvolnil přijímač pro další zařízení.
+
 ## 0.4.1
 - Nespojitelný reproduktor se pozná podle skutečné skupiny (MA ho vynechá bez chyby), přepínač se vrátí na vypnuto.
 

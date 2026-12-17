@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).parent / "vendor"))
 
 import matching as m  # noqa: E402
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 LOG = logging.getLogger("party_gateway")
 DATA = Path(os.environ.get("PG_DATA", "/data"))
 WEB_DIR = Path(__file__).parent / "web"
@@ -1118,10 +1118,12 @@ class Gateway:
                                                                     "client_model", "client_name")}
                 self.ap = keep
                 self.ap["session_at"] = str(now)
+                self.ap["first"] = "1"
             self.ap[sub] = value
         elif sub in ("client_model", "client_name", "user_agent"):
             self.ap[sub] = value
         elif sub == "active_start":
+            self.ap["first"] = "1"  # první skladba relace = ta, která hrála už před připojením
             LOG.info("AirPlay: připojeno %s (%s)", self.ap.get("client_name") or self.ap.get("client_ip", "?"),
                      self.ap.get("client_model", ""))
         elif sub == "active_end":
@@ -1190,9 +1192,16 @@ class Gateway:
             position = None  # pozice patří předchozí skladbě
         LOG.info("AirPlay od %s (%s): %s – %s, pozice %s, track_id=%s", device_name, ip, artist, title,
                  f"{position:.0f} s" if position is not None else "?", snap.get("track_id", "—"))
-        if position is not None and position > NEW_SONG_MAX:
-            # skladba hrála už před připojením k „Party“ → host ji nevybral pro party
+        duration = m.progress_duration(snap.get("progress", "")) if snap.get("progress") else None
+        first = snap.get("first") == "1"
+        self.ap.pop("first", None)
+        # iOS posílá pozici nespolehlivě (záporné i větší než délka skladby) → věřit jen rozumné hodnotě
+        sane = position is not None and duration and NEW_SONG_MAX < position < duration
+        if first and sane:
+            # při připojení k „Party“ už skladba hrála → host ji nevybral pro party; pauza uvolní přijímač
             LOG.info("AirPlay: %s – %s je rozehraná (%.0f s), nepřidávám", artist, title, position)
+            if self.cfg.pause_guest_after_capture and self.bus:
+                self.bus.publish(f"{SPS}/remote", "pause")
             session = snap.get("session_at", "") + who
             if session not in self.ap_hello:
                 self.ap_hello.add(session)

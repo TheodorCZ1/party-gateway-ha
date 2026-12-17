@@ -605,7 +605,7 @@ def test_airplay_song_already_playing_when_connecting_is_ignored(gw):
         await capture(gw, "Thunderstruck", "AC/DC", position=74)
         assert gw.ha.calls == [] and gw.store.requests == []
         assert "je připojený přes AirPlay" in gw.store.last_event
-        assert gw.bus.last("party_gateway/airplay/remote") is None  # nepauzovat
+        assert gw.bus.last("party_gateway/airplay/remote") == "pause"  # uvolnit přijímač
         # host pustí jinou skladbu od začátku
         gw.on_airplay("metadata_start", "")
         gw.on_airplay("title", "nezvládám")
@@ -1015,7 +1015,19 @@ def test_pipe_parsing_and_progress():
                       ("progress", "100/441100/900000")]
     assert rest.strip() == "<item><type>636f" and m.progress_seconds("100/441100/900000") == 10.0
     assert m.progress_seconds(f"{2**32 - 44100}/44100/0") == 2.0  # přetečení RTP času
+    assert m.progress_seconds(f"{2 * 44100}/{44100}/0") == -1.0  # iOS: těsně před začátkem skladby
     assert m.airplay_artist("Eminem - Topic") == ("Eminem", "YouTube Music")
     assert m.airplay_artist("AC/DC") == ("AC/DC", "AirPlay")
     cands = [{"title": "Ode to Joy (Arr. Peter Schindler)", "artist": "Lang Lang", "album": "Beethoven: The Piano Concertos"}]
     assert m.album_match(cands, "Ode to Joy (Arr. Peter Schindler)", "Beethoven - The Piano Concertos")
+
+
+def test_airplay_bogus_progress_is_new_song(gw):
+    """iOS 17. 12.: Mockingbird „97391 s“ (záporná pozice) a Óda „1548 s“ (víc než délka) = nové skladby."""
+    async def run():
+        await capture(gw, "Mockingbird", "Eminem", position=-2)
+        assert [c[1].title for c in gw.ha.calls] == ["Mockingbird"]
+        await capture(gw, "Thunderstruck", "AC/DC", ip="192.168.2.40", device_id="CC:DD", position=1548)
+        assert len(gw.ha.calls) == 2
+
+    asyncio.run(run())
