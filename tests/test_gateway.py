@@ -96,6 +96,7 @@ class FakeHA:
         self.ci = None  # current_index
         self.ended = False
         self.elapsed = 0
+        self.position = 0
         self.n = 0
 
     # fronta
@@ -136,7 +137,8 @@ class FakeHA:
         self.items, self.ci, self.ended, self.player_state = [], None, False, "idle"
 
     async def state(self, entity_id):
-        return {"entity_id": entity_id, "state": self.player_state}
+        return {"entity_id": entity_id, "state": self.player_state,
+                "attributes": {"media_position": self.position}}
 
     async def states(self):
         return STATES
@@ -792,3 +794,25 @@ def test_requests_from_ha_host_are_not_merged(gw, monkeypatch):
     assert gw.guest_ip("192.168.0.186") == "" and gw.guest_ip("172.30.32.2") == ""
     assert gw.guest_ip("192.168.2.21") == "192.168.2.21"
     assert asyncio.run(gw.lookup_name("192.168.0.186")) == ""
+
+
+def test_autoplay_starts_fresh_song_from_beginning(gw):
+    async def run():
+        gw.ha.position = 107  # MA navázal na dřívější pozici stejné skladby
+        ok, msg, _ = await gw.submit(web_guest(gw), g.Track("1", "A"), "Hledání")
+        assert ok and msg.endswith("a pouštím ji")
+        assert ("media_player", "media_seek", {"entity_id": "media_player.pro_ject_jukebox_e1", "seek_position": 0}) \
+            in gw.ha.services
+
+    asyncio.run(run())
+
+
+def test_autoplay_message_when_older_item_starts(gw):
+    async def run():
+        await gw.on_command(["autoplay"], "OFF")
+        await gw.submit(web_guest(gw), g.Track("1", "A"), "Hledání")
+        await gw.on_command(["autoplay"], "ON")
+        ok, msg, _ = await gw.submit(web_guest(gw, "web_b", "Bára"), g.Track("2", "B"), "Hledání")
+        assert ok and msg.endswith("ve frontě #1 (spouštím frontu)")
+
+    asyncio.run(run())

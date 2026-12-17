@@ -1,5 +1,9 @@
 # Změny
 
+## 0.3.2
+- Nově spuštěná skladba hraje od začátku (MA navazoval na dřívější pozici stejné skladby).
+- Přesnější hláška, když automatický start pustí dřívější skladbu z fronty.
+
 ## 0.3.1
 - Požadavky ze samotného HA (ingress, proxy) se nespojují do jednoho hosta a nedostanou jméno Homebridge z mDNS.
 

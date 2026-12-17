@@ -37,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).parent / "vendor"))
 
 import matching as m  # noqa: E402
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 LOG = logging.getLogger("party_gateway")
 DATA = Path(os.environ.get("PG_DATA", "/data"))
 WEB_DIR = Path(__file__).parent / "web"
@@ -626,7 +626,13 @@ class Gateway:
         await self.refresh_queue()
         started = await self._autoplay(req)
         pos = self.position_of(req)
-        tail = " a pouštím ji" if started else (f" · ve frontě #{pos}" if pos else "")
+        now_playing = (self.snap.get("playing") or {}).get("id")
+        if started and req.qid and now_playing == req.qid:
+            tail = " a pouštím ji"
+        elif pos:
+            tail = f" · ve frontě #{pos}" + (" (spouštím frontu)" if started else "")
+        else:
+            tail = ""
         return True, f"Zařazeno: {track.label()}{tail}"
 
     async def _attach_queue_item(self, req: Request, before: int | None) -> None:
@@ -701,6 +707,11 @@ class Gateway:
             await asyncio.sleep(STEP)
             st = await self.ha.state(target)
             if st and st.get("state") == "playing":
+                pos = (st.get("attributes") or {}).get("media_position") or 0
+                if fresh and pos > 5:
+                    # MA si u skladby pamatuje dřívější pozici a navázal by uprostřed; nová skladba hraje od začátku
+                    LOG.info("Přehrávání začalo v %s s, vracím na začátek", pos)
+                    await self.ha.call("media_player", "media_seek", {"entity_id": target, "seek_position": 0})
                 await self.refresh_queue()
                 return True
         if service == "media_next_track":
