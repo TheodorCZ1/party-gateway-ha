@@ -2,20 +2,21 @@
 """Party Gateway – hosté posílají skladby ze svých aplikací do fronty Music Assistanta.
 
 Kanály:
-* AirPlay přijímač „🎉 Party“ (shairport-sync, bez zvuku): zachytí název a interpreta
-  skladby, kterou host pustil z jakékoli aplikace na iPhonu / Macu, a pak mu přehrávání pozastaví.
-* Webová stránka: odkaz z libovolné služby (název a interpret ze stránky služby, volitelně song.link
-  s klíčem) nebo hledání v Apple Music.
+* AirPlay přijímač (shairport-sync, bez zvuku): zachytí název a interpreta skladby, kterou host
+  pustil z jakékoli aplikace na iPhonu / iPadu / Macu, a pak mu přehrávání pozastaví.
+* Webová stránka: odkaz z libovolné služby nebo hledání v Apple Music.
 
-Skladba se dohledá v katalogu Apple Music a HA akcí music_assistant.play_media
-(enqueue: add) se zařadí na konec fronty vybraného přehrávače.
-Každý host má v HA vlastní zařízení (MQTT Discovery).
+Skladba se dohledá v katalogu Apple Music a HA akcí music_assistant.play_media (enqueue: add)
+se zařadí na konec fronty vybraného přehrávače. Gateway si vede záznam každého požadavku
+(kdo, z jakého zařízení a zdroje, kdy, s jakým výsledkem) a páruje ho se skutečnou frontou
+Music Assistanta (music_assistant.get_queue). Z toho vzniká TV dashboard na /tv.
 """
 
 from __future__ import annotations
 
 import asyncio
 import html
+import io
 import json
 import logging
 import os
@@ -23,16 +24,20 @@ import secrets
 import signal
 import socket
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 import aiohttp
 from aiohttp import web
 import paho.mqtt.client as mqtt
 
-import matching as m
+import sys
 
-VERSION = "0.2.1"
+sys.path.insert(0, str(Path(__file__).parent / "vendor"))
+
+import matching as m  # noqa: E402
+
+VERSION = "0.3.0"
 LOG = logging.getLogger("party_gateway")
 DATA = Path(os.environ.get("PG_DATA", "/data"))
 WEB_DIR = Path(__file__).parent / "web"
@@ -52,6 +57,10 @@ DEFAULT_TARGET = "media_player.pro_ject_jukebox_e1"
 NOT_STARTED = ("idle", "off", "standby", "on", "unknown")
 CRAWLER_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
 BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+REPLAY_WINDOW = 8  # s: opakovaná metadata stejné skladby ze stejného zařízení = tentýž pokus
+ACTIVE_WINDOW = 30 * 60  # s: host je „připojený“, když byl aktivní v posledních 30 min
+QUEUE_LIMIT = 40  # kolik položek fronty od právě hrající se načítá
+STEP = 1.0  # s: krok čekání na start přehrávání (v testech se zkracuje)
 
 
 # ---------------------------------------------------------------- konfigurace a stav
@@ -77,15 +86,47 @@ class Config:
         return cls(**{k: v for k, v in raw.items() if k in cls.__dataclass_fields__})
 
 
+def _from_dict(cls, data: dict):
+    """Dataclass ze slovníku; neznámé klíče (starší / novější verze stavu) přeskočí."""
+    names = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in data.items() if k in names})
+
+
 @dataclass
 class Guest:
     gid: str
-    name: str
-    source: str  # AirPlay / Web
+    name: str  # název zařízení (AirPlay, z mDNS) nebo jméno zadané na webu
+    source: str  # kanál: AirPlay / Web
+    device: str = ""  # iPhone / iPad / Mac / Android …
     count: int = 0
     allowed: bool = True
     last_request: str = ""
     last_at: float = 0.0
+    last_seen: float = 0.0
+    ip: str = ""
+    person: str = ""  # jméno zadané na webu
+
+
+@dataclass
+class Request:
+    """Jeden požadavek hosta – i odmítnutý, aby bylo vidět proč."""
+
+    rid: str
+    gid: str
+    title: str
+    artist: str = ""
+    album: str = ""
+    artwork: str = ""
+    apple_id: str | None = None
+    source: str = ""  # Apple Music / Spotify / YouTube Music / AirPlay / Hledání …
+    at: float = 0.0
+    status: str = "queued"  # queued / playing / played / removed / rejected / failed
+    reason: str = ""
+    qid: str = ""  # queue_item_id v Music Assistantu
+
+    @property
+    def uri(self) -> str:
+        return f"apple_music://track/{self.apple_id}" if self.apple_id else ""
 
 
 @dataclass
@@ -118,7 +159,9 @@ class Store:
         self.last_request = ""
         self.last_event = ""
         self.guests: dict[str, Guest] = {}
-        self.recent: list[str] = []
+        self.requests: list[Request] = []
+        self.events: list[dict] = []
+        self.aliases: dict[str, str] = {}  # další gid stejného zařízení → hlavní gid
         self.own_names: list[str] = ["🎉 Party"]
         if path.exists():
             try:
@@ -130,8 +173,10 @@ class Store:
                 self.max_per_guest = int(raw.get("max_per_guest", self.max_per_guest))
                 self.total = int(raw.get("total", 0))
                 self.last_request = raw.get("last_request", "")
-                self.recent = list(raw.get("recent", []))[-200:]
-                self.guests = {g["gid"]: Guest(**g) for g in raw.get("guests", [])}
+                self.guests = {g["gid"]: _from_dict(Guest, g) for g in raw.get("guests", [])}
+                self.requests = [_from_dict(Request, r) for r in raw.get("requests", [])][-300:]
+                self.events = list(raw.get("events", []))[-50:]
+                self.aliases = dict(raw.get("aliases", {}))
             except (ValueError, TypeError, KeyError) as err:
                 LOG.warning("Stav se nepodařilo načíst (%s), začínám načisto", err)
 
@@ -144,8 +189,10 @@ class Store:
             "max_per_guest": self.max_per_guest,
             "total": self.total,
             "last_request": self.last_request,
-            "recent": self.recent[-200:],
             "guests": [asdict(g) for g in self.guests.values()],
+            "requests": [asdict(r) for r in self.requests[-300:]],
+            "events": self.events[-50:],
+            "aliases": self.aliases,
         }
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1))
@@ -184,6 +231,19 @@ class HomeAssistant:
             if r.status != 200:
                 LOG.warning("%s.%s selhalo: HA %s %s", domain, service, r.status, (await r.text())[:200])
             return r.status == 200
+
+    async def get_queue(self, entity_id: str, limit: int = 0, offset: int = 0) -> dict | None:
+        """music_assistant.get_queue s odpovědí: stav fronty a (s limitem) její položky."""
+        data = {"entity_id": entity_id, "limit": limit, "offset": offset}
+        async with self.session.post(
+            f"{SUP}/core/api/services/music_assistant/get_queue?return_response",
+            headers=self.headers, json=data, timeout=HTTP_TIMEOUT,
+        ) as r:
+            if r.status != 200:
+                LOG.debug("get_queue %s: HA %s", entity_id, r.status)
+                return None
+            body = await r.json()
+        return (body.get("service_response") or {}).get(entity_id)
 
     async def enqueue(self, player: str, track: Track) -> tuple[bool, str]:
         """Zařadí skladbu na konec fronty. Když selže ID z Apple Music, zkusí hledání podle jména."""
@@ -424,6 +484,18 @@ class Bus:
 # ---------------------------------------------------------------- jádro
 
 
+STATUS_TEXT = {
+    "queued": "Ve frontě",
+    "playing": "Hraje",
+    "played": "Odehráno",
+    "skipped": "Přeskočeno",
+    "removed": "Odebráno z fronty",
+    "rejected": "Nepřidáno",
+    "failed": "Chyba",
+}
+OPEN = ("queued", "playing")
+
+
 class Gateway:
     def __init__(self, cfg: Config, store: Store, ha: HomeAssistant, resolver: Resolver):
         self.cfg = cfg
@@ -431,74 +503,320 @@ class Gateway:
         self.ha = ha
         self.resolver = resolver
         self.bus: Bus | None = None
-        self.lock = asyncio.Lock()
+        self.lock = asyncio.Lock()  # zařazování jednoho požadavku po druhém
+        self.qlock = asyncio.Lock()  # čtení fronty
         # AirPlay relace
         self.ap: dict[str, str] = {}
-        self.ap_captured: set[tuple[str, str]] = set()
+        self.ap_last: dict[tuple, float] = {}  # (relace, skladba) → kdy naposledy zachycena
         self.ap_task: asyncio.Task | None = None
         self.players: dict[str, str] = {}  # entity_id → popisek ve výběru
-        self.names: dict[str, str] = {}  # IP → jméno telefonu z mDNS
+        self.names: dict[str, str] = {}  # IP → jméno zařízení z mDNS
+        self.lookup_ctx: dict[str, dict[str, tuple[str, float]]] = {}  # gid → id skladby → (zdroj, čas)
+        # fronta Music Assistanta
+        self.snap: dict = {}
+        self.snap_changed = asyncio.Event()
+        self.tv_seen = 0.0
 
     # -------- hosté
 
-    def guest(self, gid: str, name: str, source: str) -> Guest:
+    def _resolve_gid(self, gid: str, ip: str) -> str:
+        """Jeden telefon = jeden host, i když posílá přes AirPlay i přes web (podle IP)."""
+        gid = self.store.aliases.get(gid, gid)
+        if gid not in self.store.guests and ip:
+            now = time.time()
+            same = [g for g in self.store.guests.values() if g.ip == ip and now - g.last_seen < 6 * 3600]
+            if same:
+                self.store.aliases[gid] = same[0].gid
+                gid = same[0].gid
+        return gid
+
+    def guest(self, gid: str, *, channel: str, ip: str = "", person: str = "", device_name: str = "",
+              device: str = "") -> Guest:
+        gid = self._resolve_gid(gid, ip)
         g = self.store.guests.get(gid)
+        created = g is None
         if g is None:
-            g = Guest(gid=gid, name=name or "Host", source=source)
+            g = Guest(gid=gid, name=device_name or person or "Host", source=channel)
             self.store.guests[gid] = g
+        changed = created
+        if channel not in g.source.split(" + "):
+            g.source = f"{g.source} + {channel}"
+            changed = True
+        if person and person != g.person:
+            g.person = person
+            changed = True
+        if device_name and device_name != g.name:
+            g.name = device_name
+            changed = True
+        elif not device_name and person and g.name in ("Host", ""):
+            g.name = person
+            changed = True
+        if device and not g.device:
+            g.device = device
+        if ip:
+            g.ip = ip
+        g.last_seen = time.time()
+        if changed:
             self.store.save()
-            self.publish_guest_discovery(g)
-        elif name and name != g.name:
-            g.name = name
             self.publish_guest_discovery(g)
         return g
 
-    async def submit(self, guest: Guest, track: Track) -> tuple[bool, str]:
-        async with self.lock:
-            ok, msg = await self._submit(guest, track)
-            self.store.last_event = f"{'✅' if ok else '⛔'} {guest.name}: {msg}"
-            LOG.info("%s", self.store.last_event)
-            self.publish_state()
-            return ok, msg
+    def label(self, g: Guest) -> str:
+        if g.person and g.person.lower() not in g.name.lower():
+            return f"{g.person} · {g.name}"
+        return g.name
 
-    async def _submit(self, guest: Guest, track: Track) -> tuple[bool, str]:
+    def event(self, ok: bool | None, text: str) -> None:
+        self.store.events.append({"at": time.time(), "ok": ok, "text": text})
+        self.store.events = self.store.events[-50:]
+        self.store.last_event = ("✅ " if ok else "⛔ " if ok is False else "") + text
+        LOG.info("%s", self.store.last_event)
+
+    # -------- požadavky
+
+    async def submit(self, guest: Guest, track: Track, source: str) -> tuple[bool, str, Request]:
+        async with self.lock:
+            req = Request(
+                rid=secrets.token_hex(5), gid=guest.gid, title=track.title, artist=track.artist,
+                album=track.album, artwork=m.big_artwork(track.artwork), apple_id=track.id,
+                source=source, at=time.time(),
+            )
+            req.status = "pending"
+            self.store.requests.append(req)
+            self.store.requests = self.store.requests[-300:]
+            ok, msg = await self._submit(guest, track, req)
+            if not ok:
+                req.status = "failed" if msg.startswith("Skladbu se nepodařilo") else "rejected"
+                reason = msg.replace(track.label(), "", 1).strip()
+                req.reason = (reason[:1].upper() + reason[1:]) if reason else msg
+            self.event(ok, f"{self.label(guest)}: {msg}")
+            self.store.save()
+            self.publish_state()
+            self.snap_changed.set()
+            return ok, msg, req
+
+    async def _submit(self, guest: Guest, track: Track, req: Request) -> tuple[bool, str]:
         if not self.store.enabled:
             return False, "Party je teď pozastavená."
         if not guest.allowed:
             return False, "Přidávání skladeb máš vypnuté."
+        await self.refresh_queue()
+        dup = self.find_upcoming(req)
+        if dup is not None:
+            pos, playing = dup
+            where = "právě hraje" if playing else (f"už je ve frontě (#{pos})" if pos else "už je ve frontě")
+            return False, f"{track.label()} {where}."
         wait = self.cfg.cooldown_seconds - (time.time() - guest.last_at)
         if guest.last_at and wait > 0:
             return False, f"Další skladbu můžeš přidat za {int(wait) + 1} s."
         if guest.count >= self.store.max_per_guest:
             return False, f"Vyčerpal(a) jsi limit {self.store.max_per_guest} skladeb na hosta."
-        if track.key() in self.store.recent:
-            return False, f"{track.label()} už dnes zařazená byla."
+        before = self.snap.get("total", 0) if self.snap.get("ok") else None
         ok, err = await self.ha.enqueue(self.store.target, track)
         if not ok:
             return False, "Skladbu se nepodařilo zařadit do fronty."
-        await self._autoplay()
+        req.status = "queued"
+        await self._attach_queue_item(req, before)
         guest.count += 1
         guest.last_at = time.time()
         guest.last_request = track.label()
         self.store.total += 1
-        self.store.last_request = f"{track.label()} ({guest.name})"
-        self.store.recent.append(track.key())
-        self.store.recent = self.store.recent[-200:]
-        self.store.save()
+        self.store.last_request = f"{track.label()} ({self.label(guest)})"
         self.publish_guest_state(guest)
-        return True, f"Zařazeno: {track.label()}"
+        await self.refresh_queue()
+        started = await self._autoplay(req)
+        pos = self.position_of(req)
+        tail = " a pouštím ji" if started else (f" · ve frontě #{pos}" if pos else "")
+        return True, f"Zařazeno: {track.label()}{tail}"
 
-    async def _autoplay(self) -> None:
-        """Když cílový reproduktor nehraje (a není ručně pozastavený), spustí frontu."""
+    async def _attach_queue_item(self, req: Request, before: int | None) -> None:
+        """Najde položku, kterou MA právě přidal na konec fronty, a spáruje ji s požadavkem."""
+        if before is None:
+            return
+        for _ in range(4):
+            try:
+                info = await self.ha.get_queue(self.store.target, 0)
+                total = int((info or {}).get("items") or 0)
+                if total > before:
+                    got = await self.ha.get_queue(self.store.target, min(total - before, 20), before)
+                    new = [m.queue_item_view(i) for i in (got or {}).get("queue_items") or []]
+                    mine = [v for v in new if m.same_track(v["uri"], req.uri, v["title"], v["artist"],
+                                                           req.title, req.artist)]
+                    pick = (mine or new)[-1:] if (mine or new) else []
+                    if pick:
+                        req.qid = pick[0]["id"]
+                        if pick[0]["image"] and not req.artwork:
+                            req.artwork = pick[0]["image"]
+                        return
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
+                LOG.debug("Párování s frontou: %s", err)
+            await asyncio.sleep(0.7 * STEP)
+
+    def find_upcoming(self, req: Request) -> tuple[int, bool] | None:
+        """(pozice, hraje?) když stejná skladba ještě čeká ve frontě nebo právě hraje."""
+        snap = self.snap
+        if snap.get("ok"):
+            if snap.get("playing") and self._same(snap["playing"], req):
+                return 0, True
+            for i, it in enumerate(snap.get("upcoming", []), 1):
+                if self._same(it, req):
+                    return i, False
+        # ještě nespárované čerstvé požadavky
+        now = time.time()
+        for r in self.store.requests:
+            if r.status == "queued" and not r.qid and now - r.at < 120 and m.same_track(
+                    r.uri, req.uri, r.title, r.artist, req.title, req.artist):
+                return 0, False
+        return None
+
+    @staticmethod
+    def _same(item: dict, req: Request) -> bool:
+        return m.same_track(item.get("uri", ""), req.uri, item.get("title", ""), item.get("artist", ""),
+                            req.title, req.artist)
+
+    def position_of(self, req: Request) -> int:
+        for i, it in enumerate(self.snap.get("upcoming", []), 1):
+            if req.qid and it["id"] == req.qid:
+                return i
+        return 0
+
+    async def _autoplay(self, req: Request) -> bool:
+        """Když cílový reproduktor nehraje (a host ho nepozastavil), spustí frontu od první nové skladby."""
         if not self.store.autoplay:
-            return
-        try:
-            st = await self.ha.state(self.store.target)
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            return
-        if st and st.get("state") in NOT_STARTED:
-            LOG.info("Spouštím přehrávání na %s (stav %s)", self.store.target, st.get("state"))
-            await self.ha.call("media_player", "media_play", {"entity_id": self.store.target})
+            return False
+        snap = self.snap
+        state = snap.get("state", "unknown")
+        if state not in NOT_STARTED:
+            return False
+        target = self.store.target
+        current = snap.get("current")
+        current_req = self.request_by_qid(current["id"]) if current else None
+        fresh = current is None or (current_req is not None and current_req.status == "queued")
+        # Zastavená fronta stojí na poslední odehrané skladbě: „play“ by ji pustil znovu
+        # (nebo celou frontu od začátku), proto se posune na další položku.
+        service = "media_play" if fresh else "media_next_track"
+        LOG.info("Spouštím přehrávání na %s (stav %s, %s)", target, state, service)
+        await self.ha.call("media_player", service, {"entity_id": target})
+        for _ in range(8):
+            await asyncio.sleep(STEP)
+            st = await self.ha.state(target)
+            if st and st.get("state") == "playing":
+                await self.refresh_queue()
+                return True
+        if service == "media_next_track":
+            LOG.info("Další skladba nezačala, zkouším media_play")
+            await self.ha.call("media_player", "media_play", {"entity_id": target})
+            await asyncio.sleep(2 * STEP)
+        await self.refresh_queue()
+        return self.snap.get("state") == "playing"
+
+    def request_by_qid(self, qid: str) -> Request | None:
+        if not qid:
+            return None
+        for r in reversed(self.store.requests):
+            if r.qid == qid:
+                return r
+        return None
+
+    # -------- fronta Music Assistanta
+
+    async def refresh_queue(self) -> None:
+        async with self.qlock:
+            try:
+                snap = await self._read_queue()
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError) as err:
+                LOG.debug("Fronta MA nejde načíst: %s", err)
+                snap = {"ok": False, "error": str(err)}
+            prev = self.snap
+            self.snap = snap
+            if snap.get("ok"):
+                if self._apply_snapshot(snap, prev):
+                    self.store.save()
+
+    async def _read_queue(self) -> dict:
+        target = self.store.target
+        st = await self.ha.state(target) or {}
+        state = st.get("state", "unknown")
+        info = await self.ha.get_queue(target, 0)
+        snap = {"ok": True, "target": target, "state": state, "fetched": time.time(), "total": 0,
+                "current": None, "playing": None, "upcoming": [], "more": 0, "elapsed": 0}
+        if info is None:
+            if state in ("unavailable",):
+                return {"ok": False, "error": "Přehrávač je nedostupný.", "state": state}
+            return snap  # bez aktivní fronty
+        total = int(info.get("items") or 0)
+        ci = info.get("current_index")
+        offset = max(0, int(ci or 0))
+        items: list[dict] = []
+        if total and offset < total:
+            got = await self.ha.get_queue(target, QUEUE_LIMIT, offset)
+            if got and got.get("current_index") not in (None, ci):
+                # mezitím se posunula další skladba
+                ci = got.get("current_index")
+                offset = max(0, int(ci or 0))
+                got = await self.ha.get_queue(target, QUEUE_LIMIT, offset)
+            items = [m.queue_item_view(i) for i in (got or {}).get("queue_items") or []]
+        snap.update(total=total, elapsed=int(info.get("elapsed_time") or 0), queue_id=info.get("queue_id", ""),
+                    more=max(0, total - offset - len(items)))
+        current = items[0] if (ci is not None and items) else None
+        rest = items[1:] if current else items
+        snap["current"] = current
+        if current and state in ("playing", "paused", "buffering"):
+            snap["playing"] = current
+            snap["upcoming"] = rest
+        elif current:
+            # stojí: aktuální položka je „další“, jen pokud ještě nehrála (nově zařazená)
+            req = self.request_by_qid(current["id"])
+            snap["upcoming"] = ([current] if req and req.status == "queued" else []) + rest
+        else:
+            snap["upcoming"] = rest
+        snap["window"] = [it["id"] for it in items]
+        return snap
+
+    def _apply_snapshot(self, snap: dict, prev: dict) -> bool:
+        """Stavy požadavků podle skutečné fronty. Vrací True, když se něco změnilo."""
+        changed = False
+        window = set(snap.get("window", []))
+        playing_id = snap["playing"]["id"] if snap.get("playing") else ""
+        current_id = snap["current"]["id"] if snap.get("current") else ""
+        upcoming = {it["id"] for it in snap.get("upcoming", [])}
+        shrunk = prev.get("ok") and snap.get("total", 0) < prev.get("total", 0)
+        truncated = snap.get("more", 0) > 0
+        now = time.time()
+        # dodatečné spárování požadavků bez položky fronty (podle skladby)
+        mapped = {r.qid for r in self.store.requests if r.qid}
+        visible = ([snap["playing"]] if snap.get("playing") else []) + snap.get("upcoming", [])
+        for it in visible:
+            if it["id"] in mapped:
+                continue
+            for r in self.store.requests:
+                if r.status == "queued" and not r.qid and now - r.at < 600 and self._same(it, r):
+                    r.qid = it["id"]
+                    mapped.add(r.qid)
+                    changed = True
+                    break
+        for r in self.store.requests:
+            if r.status not in OPEN or not r.qid:
+                continue
+            old = r.status
+            if r.qid == playing_id:
+                r.status = "playing"
+            elif r.qid in upcoming:
+                r.status = "queued"
+            elif r.qid == current_id:
+                # fronta stojí na položce, která už hrála
+                r.status = "played" if old == "playing" else old
+            elif r.qid in window or (truncated and old == "queued"):
+                pass
+            else:
+                r.status = "played" if old == "playing" else ("removed" if shrunk else "skipped")
+            if r.status != old:
+                changed = True
+                if r.status == "playing":
+                    g = self.store.guests.get(r.gid)
+                    self.event(None, f"▶ Hraje {r.artist + ' – ' if r.artist else ''}{r.title}"
+                                     f" (přidal(a) {self.label(g) if g else 'host'})")
+        return changed
 
     # -------- přehrávače Music Assistanta
 
@@ -532,7 +850,7 @@ class Gateway:
         return self.players.get(self.store.target, self.store.target)
 
     async def lookup_name(self, ip: str) -> str:
-        """Jméno telefonu podle IP přes mDNS (např. Theodors-iPhone.local → Theodors iPhone)."""
+        """Jméno zařízení podle IP přes mDNS (např. Theodors-iPhone.local → Theodors iPhone)."""
         if not ip:
             return ""
         if ip in self.names:
@@ -559,21 +877,22 @@ class Gateway:
         value = payload.strip()
         if sub == "active_end":
             self.ap = {}
-            self.ap_captured = set()
             if self.ap_task:
                 self.ap_task.cancel()
-        elif sub in ("client_name", "client_ip", "client_device_id"):
+        elif sub in ("client_name", "client_ip", "client_device_id", "client_model"):
             old = self.ap.get(sub)
-            if old and old != value:
-                # jiný telefon převzal přijímač → nová relace
+            if old and old != value and sub != "client_model":
+                # jiné zařízení převzalo přijímač → nová relace
                 self.ap = {}
-                self.ap_captured = set()
             self.ap[sub] = value
+        elif sub == "track_id":
+            self.ap["track_id"] = value
         elif sub in ("title", "artist", "album"):
             self.ap[sub] = value
             if sub in ("title", "artist"):
                 self._schedule_capture()
         elif sub in ("play_start", "play_resume"):
+            # i opakované spuštění stejné skladby je nový pokus hosta
             self._schedule_capture()
 
     def _schedule_capture(self) -> None:
@@ -586,23 +905,28 @@ class Gateway:
         title, artist = self.ap.get("title", ""), self.ap.get("artist", "")
         if not title:
             return
-        if HOST_IP and self.ap.get("client_ip") == HOST_IP:
-            # hraje sem Music Assistant (nebo jiná aplikace na HA) – nezachytávat, jinak smyčka
-            if (m.norm(title), m.norm(artist)) not in self.ap_captured:
-                self.ap_captured.add((m.norm(title), m.norm(artist)))
-                LOG.warning("Ignoruji AirPlay z HA (%s): %s – %s. V MA nepoužívej „%s“ jako reproduktor.",
-                            HOST_IP, artist, title, self.cfg.party_name)
-            return
-        key = (m.norm(title), m.norm(artist))
-        if key in self.ap_captured:
-            return
-        self.ap_captured.add(key)
         ip = self.ap.get("client_ip", "")
         who = self.ap.get("client_device_id") or self.ap.get("client_name") or ip or "neznamy"
-        name = self.ap.get("client_name") or await self.lookup_name(ip) or (f"AirPlay {ip}" if ip else "AirPlay host")
-        guest = self.guest("ap_" + m.slug(who, 30), name, "AirPlay")
+        key = (who, m.norm(title), m.norm(artist))
+        now = time.time()
+        if now - self.ap_last.get(key, 0) < REPLAY_WINDOW:
+            return  # stejná dávka metadat (iOS je posílá vícekrát)
+        self.ap_last[key] = now
+        if HOST_IP and ip == HOST_IP:
+            # hraje sem Music Assistant (nebo jiná aplikace na HA) – nezachytávat, jinak smyčka
+            LOG.warning("Ignoruji AirPlay z HA (%s): %s – %s. V MA nepoužívej „%s“ jako reproduktor.",
+                        HOST_IP, artist, title, self.cfg.party_name)
+            return
+        device_name = self.ap.get("client_name") or await self.lookup_name(ip) or (
+            f"AirPlay {ip}" if ip else "AirPlay host")
+        device = m.device_from_airplay(self.ap.get("client_model", ""), device_name)
+        guest = self.guest("ap_" + m.slug(who, 30), channel="AirPlay", ip=ip, device_name=device_name, device=device)
+        tid = self.ap.get("track_id", "").strip("0x").strip("0")
+        source = "Apple Music" if tid else "AirPlay"
+        LOG.info("AirPlay od %s (%s): %s – %s, track_id=%s", device_name, ip, artist, title,
+                 self.ap.get("track_id", "—"))
         track = await self.resolver.from_metadata(title, artist) or Track(None, title, artist, self.ap.get("album", ""))
-        await self.submit(guest, track)
+        await self.submit(guest, track, source)
         if self.cfg.pause_guest_after_capture and self.bus:
             self.bus.publish(f"{SPS}/remote", "pause")
 
@@ -618,6 +942,8 @@ class Gateway:
             if chosen is None:
                 return
             self.store.target = chosen
+            self.snap = {}
+            self.snap_changed.set()
         elif parts == ["autoplay"]:
             self.store.autoplay = payload.upper() == "ON"
         elif parts == ["max_per_guest"]:
@@ -630,7 +956,16 @@ class Gateway:
                 g.count = 0
                 g.last_at = 0.0
                 self.publish_guest_state(g)
-            self.store.recent = []
+            self.event(None, "Počty skladeb hostů vynulovány")
+        elif parts == ["new_party"]:
+            for g in list(self.store.guests.values()):
+                self.remove_guest(g)
+            self.store.requests = []
+            self.store.events = []
+            self.store.aliases = {}
+            self.store.total = 0
+            self.store.last_request = ""
+            self.event(None, "Nová party – historie a hosté vymazáni")
         elif len(parts) == 3 and parts[0] == "guest" and parts[1] in self.store.guests:
             g = self.store.guests[parts[1]]
             if parts[2] == "allowed":
@@ -644,11 +979,12 @@ class Gateway:
         self.publish_state()
 
     def remove_guest(self, g: Guest) -> None:
-        for component, key in self._guest_entities():
-            self.bus.publish(f"{DISC}/{component}/{ROOT}/guest_{g.gid}_{key}/config", "", retain=True)
-        for key in ("state",):
-            self.bus.publish(f"{ROOT}/guest/{g.gid}/{key}", "", retain=True)
+        if self.bus:
+            for component, key in self._guest_entities():
+                self.bus.publish(f"{DISC}/{component}/{ROOT}/guest_{g.gid}_{key}/config", "", retain=True)
+            self.bus.publish(f"{ROOT}/guest/{g.gid}/state", "", retain=True)
         self.store.guests.pop(g.gid, None)
+        self.store.aliases = {k: v for k, v in self.store.aliases.items() if v != g.gid}
 
     # -------- MQTT Discovery
 
@@ -660,13 +996,14 @@ class Gateway:
             "manufacturer": "Kutovi",
             "model": "Party Gateway",
             "sw_version": VERSION,
+            "configuration_url": f"http://{HOST_IP}:{self.cfg.web_port}/tv" if HOST_IP else None,
         }
 
     def _entity(self, component: str, key: str, name: str, device: dict, unique: str, **extra) -> None:
         cfg = {
             "name": name,
             "unique_id": unique,
-            "device": device,
+            "device": {k: v for k, v in device.items() if v is not None},
             "availability_topic": f"{ROOT}/status",
             **extra,
         }
@@ -690,10 +1027,14 @@ class Gateway:
                      state_topic=f"{st}/total", icon="mdi:playlist-music")
         self._entity("sensor", "guests", "Počet hostů", d, f"{ROOT}_guests",
                      state_topic=f"{st}/guests", icon="mdi:account-group")
+        self._entity("sensor", "queue", "Skladeb ve frontě", d, f"{ROOT}_queue",
+                     state_topic=f"{st}/queue", icon="mdi:playlist-play")
         self._entity("sensor", "airplay_client", "AirPlay – připojený telefon", d, f"{ROOT}_airplay_client",
                      state_topic=f"{SPS}/client_name", icon="mdi:cellphone-sound")
         self._entity("button", "reset", "Vynulovat počty hostů", d, f"{ROOT}_reset",
                      command_topic=f"{ROOT}/cmd/reset", icon="mdi:restore")
+        self._entity("button", "new_party", "Začít novou party", d, f"{ROOT}_new_party",
+                     command_topic=f"{ROOT}/cmd/new_party", icon="mdi:broom")
         for g in self.store.guests.values():
             self.publish_guest_discovery(g)
         self.publish_state()
@@ -744,16 +1085,108 @@ class Gateway:
         self.bus.publish(f"{st}/last_event", s.last_event[:250] or "—", retain=True)
         self.bus.publish(f"{st}/total", s.total, retain=True)
         self.bus.publish(f"{st}/guests", len(s.guests), retain=True)
+        self.bus.publish(f"{st}/queue", len(self.snap.get("upcoming", [])) + self.snap.get("more", 0), retain=True)
+
+    # -------- data pro TV
+
+    def tv_state(self) -> dict:
+        now = time.time()
+        snap = self.snap
+        reqs_by_qid = {r.qid: r for r in self.store.requests if r.qid}
+
+        def who(it: dict | None) -> dict | None:
+            r = reqs_by_qid.get(it["id"]) if it else None
+            if not r:
+                return None
+            g = self.store.guests.get(r.gid)
+            return {"gid": r.gid, "name": g.name if g else "Host",
+                    "person": g.person if g and g.person != g.name else "",
+                    "device": g.device if g else "", "channels": g.source if g else "",
+                    "source": r.source, "image": r.artwork}
+
+        playing = None
+        if snap.get("playing"):
+            p = dict(snap["playing"])
+            p["by"] = who(p)
+            if not p["image"] and p["by"]:
+                p["image"] = p["by"]["image"]
+            p["elapsed"] = snap.get("elapsed", 0)
+            p["paused"] = snap.get("state") != "playing"
+            playing = p
+        # odhad, kdy která skladba začne
+        t = now + (max(0, playing["duration"] - playing["elapsed"]) if playing and playing["duration"] else 0)
+        queue = []
+        for i, it in enumerate(snap.get("upcoming", []), 1):
+            row = dict(it, pos=i, by=who(it), eta=int(t) if (playing or i > 1) else 0)
+            if not row["image"] and row["by"]:
+                row["image"] = row["by"]["image"]
+            queue.append(row)
+            t += it["duration"] or 210
+        positions = {row["id"]: row["pos"] for row in queue}
+
+        guests = []
+        ap_now = self.ap.get("client_device_id") or self.ap.get("client_ip") or ""
+        for g in self.store.guests.values():
+            mine = [r for r in self.store.requests if r.gid == g.gid]
+            items = []
+            for r in mine[-12:]:
+                items.append({
+                    "title": r.title, "artist": r.artist, "image": r.artwork, "source": r.source,
+                    "status": r.status, "status_text": STATUS_TEXT.get(r.status, r.status),
+                    "reason": r.reason, "pos": positions.get(r.qid, 0), "at": int(r.at),
+                })
+            active = now - g.last_seen < ACTIVE_WINDOW
+            connected = bool(ap_now) and g.gid == "ap_" + m.slug(ap_now, 30)
+            if not (active or connected or any(r.status in OPEN for r in mine)):
+                continue
+            guests.append({
+                "gid": g.gid, "name": g.name, "person": g.person if g.person != g.name else "",
+                "device": g.device, "channels": g.source, "count": g.count, "max": self.store.max_per_guest,
+                "allowed": g.allowed, "airplay_now": connected, "last_seen": int(g.last_seen),
+                "requests": items,
+            })
+        guests.sort(key=lambda x: (not x["airplay_now"], -x["last_seen"]))
+        return {
+            "v": VERSION,
+            "now": now,
+            "party": self.cfg.party_name,
+            "enabled": self.store.enabled,
+            "target": self.target_label(),
+            "state": snap.get("state", "unknown"),
+            "ok": bool(snap.get("ok")),
+            "error": snap.get("error", ""),
+            "join": {"airplay": self.cfg.party_name,
+                     "url": f"http://{HOST_IP}:{self.cfg.web_port}" if HOST_IP else ""},
+            "playing": playing,
+            "queue": queue,
+            "more": snap.get("more", 0),
+            "guests": guests,
+            "events": list(reversed(self.store.events[-8:])),
+            "stats": {"total": self.store.total, "guests": len(self.store.guests)},
+        }
 
 
-# ---------------------------------------------------------------- web pro hosty
+# ---------------------------------------------------------------- web pro hosty a TV
 
 
 GUEST_COOKIE = "pg_guest"
 
 
+def qr_svg(text: str) -> str | None:
+    """QR kód jako SVG (tmavé moduly, bílé pozadí). Knihovna segno je přibalená ve vendor/."""
+    try:
+        import segno
+    except ImportError:
+        return None
+    buf = io.BytesIO()
+    segno.make(text, error="m", micro=False).save(buf, kind="svg", scale=10, border=1, dark="#000", light="#fff",
+                                                  xmldecl=False, svgns=True, omitsize=True)
+    return buf.getvalue().decode("utf-8")
+
+
 def build_web(gw: Gateway) -> web.Application:
     lookups: dict[str, list[float]] = {}
+    qr_cache: dict[str, str | None] = {}
 
     async def read_json(request: web.Request) -> dict:
         try:
@@ -776,19 +1209,48 @@ def build_web(gw: Gateway) -> web.Application:
             response.set_cookie(GUEST_COOKIE, gid, max_age=60 * 60 * 24 * 365, httponly=True, samesite="Lax")
         return response
 
+    def page(name: str) -> web.Response:
+        text = (WEB_DIR / name).read_text(encoding="utf-8")
+        text = text.replace("{{PARTY_NAME}}", html.escape(gw.cfg.party_name)).replace("{{VERSION}}", VERSION)
+        return web.Response(text=text, content_type="text/html", charset="utf-8",
+                            headers={"Cache-Control": "no-cache"})
+
     async def index(request: web.Request) -> web.Response:
-        page = (WEB_DIR / "index.html").read_text(encoding="utf-8")
-        page = page.replace("{{PARTY_NAME}}", html.escape(gw.cfg.party_name))
-        return web.Response(text=page, content_type="text/html", charset="utf-8")
+        # přes HA (ingress panel) se otevře rovnou TV přehled
+        if request.headers.get("X-Ingress-Path"):
+            return page("tv.html")
+        return page("index.html")
+
+    async def tv(request: web.Request) -> web.Response:
+        return page("tv.html")
+
+    async def tv_api(request: web.Request) -> web.Response:
+        gw.tv_seen = time.time()
+        if time.time() - gw.snap.get("fetched", 0) > 6:
+            gw.snap_changed.set()
+        return web.json_response(gw.tv_state(), headers={"Cache-Control": "no-store"})
+
+    async def qr(request: web.Request) -> web.Response:
+        url = f"http://{HOST_IP}:{gw.cfg.web_port}/" if HOST_IP else ""
+        if url not in qr_cache:
+            qr_cache[url] = qr_svg(url) if url else None
+        svg = qr_cache[url]
+        if not svg:
+            raise web.HTTPNotFound()
+        return web.Response(text=svg, content_type="image/svg+xml", headers={"Cache-Control": "max-age=3600"})
 
     async def status(request: web.Request) -> web.Response:
-        g = gw.store.guests.get(request["gid"])
+        gid = gw.store.aliases.get(request["gid"], request["gid"])
+        g = gw.store.guests.get(gid)
+        mine = [r for r in gw.store.requests if g and r.gid == g.gid][-5:]
         return web.json_response({
             "party": gw.cfg.party_name,
             "enabled": gw.store.enabled,
-            "name": g.name if g else "",
+            "name": (g.person or g.name) if g else "",
             "count": g.count if g else 0,
             "max": gw.store.max_per_guest,
+            "mine": [{"title": r.title, "artist": r.artist, "status": STATUS_TEXT.get(r.status, r.status),
+                      "pos": gw.position_of(r)} for r in reversed(mine)],
         })
 
     async def lookup(request: web.Request) -> web.Response:
@@ -808,23 +1270,38 @@ def build_web(gw: Gateway) -> web.Application:
             return web.json_response({"error": str(err)}, status=422)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             return web.json_response({"error": "Hledání teď nefunguje, zkus to znovu."}, status=502)
-        return web.json_response({"results": [asdict(t) for t in tracks]})
+        source = m.source_from_url(url) if url else "Hledání"
+        ctx = {k: v for k, v in gw.lookup_ctx.get(request["gid"], {}).items() if now - v[1] < 1800}
+        for t in tracks:
+            if t.id:
+                ctx[t.id] = (source, now)
+        gw.lookup_ctx[request["gid"]] = dict(list(ctx.items())[-60:])
+        return web.json_response({"results": [asdict(t) for t in tracks], "source": source})
 
     async def request_track(request: web.Request) -> web.Response:
         body = await read_json(request)
-        name = str(body.get("name", "")).strip()[:40]
+        name = " ".join(str(body.get("name", "")).split())[:40]
         track_id = str(body.get("id", "")).strip()
         if not name:
             return web.json_response({"ok": False, "message": "Napiš svoje jméno."}, status=400)
         if not track_id.isdigit():
             return web.json_response({"ok": False, "message": "Neplatná skladba."}, status=400)
-        track = Track(track_id, str(body.get("title", ""))[:200] or "Skladba", str(body.get("artist", ""))[:200])
-        guest = gw.guest(request["gid"], name, "Web")
-        ok, msg = await gw.submit(guest, track)
+        source = gw.lookup_ctx.get(request["gid"], {}).get(track_id, ("Hledání", 0))[0]
+        track = Track(track_id, str(body.get("title", ""))[:200] or "Skladba", str(body.get("artist", ""))[:200],
+                      str(body.get("album", ""))[:200], str(body.get("artwork", ""))[:400]
+                      if str(body.get("artwork", "")).startswith("https://") else "")
+        ip = request.remote or ""
+        device_name = await gw.lookup_name(ip)
+        guest = gw.guest(request["gid"], channel="Web", ip=ip, person=name, device_name=device_name,
+                         device=m.device_from_user_agent(request.headers.get("User-Agent", "")))
+        ok, msg, _ = await gw.submit(guest, track, source)
         return web.json_response({"ok": ok, "message": msg, "count": guest.count, "max": gw.store.max_per_guest})
 
     app = web.Application(middlewares=[guest_cookie], client_max_size=16 * 1024)
     app.router.add_get("/", index)
+    app.router.add_get("/tv", tv)
+    app.router.add_get("/qr.svg", qr)
+    app.router.add_get("/api/tv", tv_api)
     app.router.add_get("/api/status", status)
     app.router.add_post("/api/lookup", lookup)
     app.router.add_post("/api/request", request_track)
@@ -929,12 +1406,32 @@ async def player_refresher(gw: "Gateway") -> None:
         await asyncio.sleep(120)
 
 
+async def queue_refresher(gw: "Gateway") -> None:
+    """Fronta MA: každé 3 s, když se dívá TV nebo něco hraje / čeká; jinak každých 30 s."""
+    await asyncio.sleep(5)
+    last_count = -1
+    while True:
+        await gw.refresh_queue()
+        count = len(gw.snap.get("upcoming", [])) + gw.snap.get("more", 0)
+        if count != last_count:
+            last_count = count
+            gw.publish_state()
+        busy = (time.time() - gw.tv_seen < 60 or gw.snap.get("state") == "playing"
+                or any(r.status in OPEN for r in gw.store.requests[-50:]))
+        gw.snap_changed.clear()
+        try:
+            await asyncio.wait_for(gw.snap_changed.wait(), 3 if busy else 30)
+        except asyncio.TimeoutError:
+            pass
+
+
 def resolve_host(host: str) -> str:
     try:
         return socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
     except OSError:
         LOG.warning("MQTT host %s nejde přeložit, používám 127.0.0.1", host)
         return "127.0.0.1"
+
 
 
 # ---------------------------------------------------------------- start
@@ -974,10 +1471,10 @@ async def main() -> None:
         gw.bus = bus
         bus.start()
 
-        runner = web.AppRunner(build_web(gw))
+        runner = web.AppRunner(build_web(gw), access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", cfg.web_port).start()
-        LOG.info("Party Gateway %s: web na portu %s, AirPlay „%s“ na portu %s, cíl %s",
+        LOG.info("Party Gateway %s: web na portu %s (TV: /tv), AirPlay „%s“ na portu %s, cíl %s",
                  VERSION, cfg.web_port, cfg.party_name, cfg.airplay_port, store.target)
 
         stop = asyncio.Event()
@@ -988,6 +1485,7 @@ async def main() -> None:
             asyncio.create_task(run_shairport(render_shairport_conf(cfg, mqtt_host, creds))),
             asyncio.create_task(mdns_self_check(cfg, gw)),
             asyncio.create_task(player_refresher(gw)),
+            asyncio.create_task(queue_refresher(gw)),
         ]
         await stop.wait()
         for t in tasks:

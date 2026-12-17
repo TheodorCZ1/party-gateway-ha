@@ -85,15 +85,55 @@ def test_conf_string_escapes():
 
 
 class FakeHA:
+    """Home Assistant + fronta Music Assistanta tak, jak se chová přes HA akce."""
+
     def __init__(self, ok=True):
         self.calls = []
         self.services = []
         self.ok = ok
         self.player_state = "idle"
+        self.items = []  # položky fronty (dict jako v music_assistant.get_queue)
+        self.ci = None  # current_index
+        self.ended = False
+        self.elapsed = 0
+        self.n = 0
+
+    # fronta
+    def _item(self, track):
+        self.n += 1
+        artists = [{"name": track.artist, "uri": "", "media_type": "artist"}] if track.artist else []
+        return {"queue_item_id": f"q{self.n}", "name": f"{track.artist} - {track.title}", "duration": 200,
+                "media_item": {"media_type": "track", "uri": f"apple_music://track/{track.id}" if track.id else
+                               f"apple_music://track/x{self.n}", "name": track.title, "version": "",
+                               "image": f"http://ma/img/{self.n}.jpg", "artists": artists,
+                               "album": {"name": track.album or "Album", "uri": "", "image": None}}}
 
     async def enqueue(self, player, track):
         self.calls.append((player, track))
-        return (True, "") if self.ok else (False, "chyba")
+        if not self.ok:
+            return False, "chyba"
+        self.items.append(self._item(track))
+        return True, ""
+
+    async def get_queue(self, entity_id, limit=0, offset=0):
+        out = {"queue_id": "pl1", "active": True, "name": "Pro-Ject", "items": len(self.items),
+               "shuffle_enabled": False, "repeat_mode": "off", "current_index": self.ci,
+               "elapsed_time": self.elapsed,
+               "current_item": self.items[self.ci] if self.ci is not None else None, "next_item": None}
+        if limit:
+            out["queue_items"] = self.items[offset:offset + limit]
+        return out
+
+    def finish(self):
+        """Aktuální skladba dohrála; na konci fronty MA zůstane stát na poslední položce."""
+        if self.ci is not None and self.ci + 1 < len(self.items):
+            self.ci += 1
+        else:
+            self.player_state = "idle"
+            self.ended = True
+
+    def clear(self):
+        self.items, self.ci, self.ended, self.player_state = [], None, False, "idle"
 
     async def state(self, entity_id):
         return {"entity_id": entity_id, "state": self.player_state}
@@ -103,6 +143,15 @@ class FakeHA:
 
     async def call(self, domain, service, data):
         self.services.append((domain, service, data))
+        if service == "media_play" and self.items:
+            if self.ended or self.ci is None:
+                self.ci = 0  # MA: skončená fronta hraje znovu od začátku
+            self.ended = False
+            self.player_state = "playing"
+        elif service == "media_next_track" and self.ci is not None and self.ci + 1 < len(self.items):
+            self.ci += 1
+            self.ended = False
+            self.player_state = "playing"
         return True
 
 
@@ -122,7 +171,8 @@ STATES = [
 
 class FakeResolver:
     def __init__(self):
-        self.catalog = {("thunderstruck", "ac dc"): g.Track("111", "Thunderstruck", "AC/DC")}
+        self.catalog = {("thunderstruck", "ac dc"): g.Track("111", "Thunderstruck", "AC/DC"),
+                        ("nezvladam", "gufrau marie april"): g.Track("555", "nezvládám", "GUFRAU & Marie April")}
 
     async def from_metadata(self, title, artist):
         return self.catalog.get((m.norm(title), m.norm(artist)))
@@ -132,7 +182,8 @@ class FakeResolver:
 
     async def from_url(self, url):
         if "spotify" in url:
-            return [g.Track("333", "Bohemian Rhapsody", "Queen")]
+            return [g.Track("333", "Bohemian Rhapsody", "Queen",
+                            artwork="https://is1-ssl.mzstatic.com/a/100x100bb.jpg")]
         raise RuntimeError("Odkaz se nepodařilo otevřít.")
 
 
@@ -152,9 +203,15 @@ class FakeBus:
         return None
 
 
+@pytest.fixture(autouse=True)
+def fast(monkeypatch):
+    monkeypatch.setattr(g, "STEP", 0.01)
+    monkeypatch.setattr(g, "REPLAY_WINDOW", 1.0)
+
+
 @pytest.fixture
 def gw(tmp_path):
-    cfg = g.Config(cooldown_seconds=30, max_requests_per_guest=2)
+    cfg = g.Config(cooldown_seconds=30, max_requests_per_guest=3)
     store = g.Store(tmp_path / "state.json", cfg)
     gateway = g.Gateway(cfg, store, FakeHA(), FakeResolver())
     gateway.bus = FakeBus()
@@ -162,40 +219,69 @@ def gw(tmp_path):
     return gateway
 
 
+def web_guest(gw, gid="web_a", person="Anna", ip=""):
+    return gw.guest(gid, channel="Web", person=person, ip=ip, device="iPhone")
+
+
+def statuses(gw):
+    return [(r.title, r.status) for r in gw.store.requests]
+
+
+async def capture(gw, title, artist, ip="192.168.2.37", device_id="AA:BB", name="Annin iPhone"):
+    gw.on_airplay("client_name", name)
+    gw.on_airplay("client_device_id", device_id)
+    gw.on_airplay("client_ip", ip)
+    gw.on_airplay("artist", artist)
+    gw.on_airplay("title", title)
+    gw.on_airplay("play_start", "")
+    await asyncio.sleep(2.7)
+
+
 # ---------------------------------------------------------------- pravidla
 
 
-def test_submit_limits(gw):
+def test_submit_limits_and_duplicates(gw):
     async def run():
-        guest = gw.guest("web_a", "Anna", "Web")
-        ok, msg = await gw.submit(guest, g.Track("1", "A", "X"))
-        assert ok and msg == "Zařazeno: X – A"
-        ok, msg = await gw.submit(guest, g.Track("2", "B", "X"))
+        anna = web_guest(gw)
+        ok, msg, req = await gw.submit(anna, g.Track("1", "A", "X"), "Spotify")
+        assert ok and msg.startswith("Zařazeno: X – A") and req.qid == "q1" and req.source == "Spotify"
+        ok, msg, _ = await gw.submit(anna, g.Track("2", "B", "X"), "Hledání")
         assert not ok and "za" in msg  # cooldown
-        guest.last_at -= 31
-        ok, _ = await gw.submit(guest, g.Track("2", "B", "X"))
+        anna.last_at -= 31
+        ok, msg, _ = await gw.submit(anna, g.Track("2", "B", "X"), "Hledání")
+        assert ok and "#1" in msg  # A hraje, B je další
+        bara = web_guest(gw, "web_b", "Bára")
+        ok, msg, _ = await gw.submit(bara, g.Track("2", "B", "X"), "Hledání")
+        assert not ok and "už je ve frontě (#1)" in msg
+        ok, msg, _ = await gw.submit(bara, g.Track("1", "A", "X"), "Hledání")
+        assert not ok and "právě hraje" in msg
+        # A dohraje, B dohraje → stejné skladby jdou zase přidat
+        gw.ha.finish()
+        await gw.refresh_queue()
+        gw.ha.finish()
+        await gw.refresh_queue()
+        assert statuses(gw)[:3] == [("A", "played"), ("B", "rejected"), ("B", "played")]
+        ok, msg, _ = await gw.submit(bara, g.Track("1", "A", "X"), "Hledání")
         assert ok
-        guest.last_at -= 31
-        ok, msg = await gw.submit(guest, g.Track("3", "C", "X"))
+        anna.last_at -= 31
+        await gw.submit(anna, g.Track("3", "C", "X"), "Hledání")
+        anna.last_at -= 31
+        ok, msg, _ = await gw.submit(anna, g.Track("4", "D", "X"), "Hledání")
         assert not ok and "limit" in msg
-        other = gw.guest("web_b", "Bára", "Web")
-        ok, msg = await gw.submit(other, g.Track("1", "A", "X"))
-        assert not ok and "zařazená" in msg  # duplicita
-        assert [c[0] for c in gw.ha.calls] == ["media_player.pro_ject_jukebox_e1"] * 2
-        assert gw.store.total == 2
+        assert gw.store.total == 4
 
     asyncio.run(run())
 
 
 def test_submit_paused_and_blocked(gw):
     async def run():
-        guest = gw.guest("web_a", "Anna", "Web")
+        guest = web_guest(gw)
         await gw.on_command(["enabled"], "OFF")
-        ok, msg = await gw.submit(guest, g.Track("1", "A"))
-        assert not ok and "pozastavená" in msg
+        ok, msg, req = await gw.submit(guest, g.Track("1", "A"), "Hledání")
+        assert not ok and "pozastavená" in msg and req.status == "rejected"
         await gw.on_command(["enabled"], "ON")
         await gw.on_command(["guest", "web_a", "allowed"], "OFF")
-        ok, msg = await gw.submit(guest, g.Track("1", "A"))
+        ok, msg, _ = await gw.submit(guest, g.Track("1", "A"), "Hledání")
         assert not ok and "vypnuté" in msg
         assert gw.ha.calls == []
 
@@ -205,14 +291,14 @@ def test_submit_paused_and_blocked(gw):
 def test_failed_enqueue_does_not_count(gw):
     async def run():
         gw.ha.ok = False
-        guest = gw.guest("web_a", "Anna", "Web")
-        ok, _ = await gw.submit(guest, g.Track("1", "A"))
-        assert not ok and guest.count == 0 and gw.store.recent == []
+        guest = web_guest(gw)
+        ok, _, req = await gw.submit(guest, g.Track("1", "A"), "Hledání")
+        assert not ok and guest.count == 0 and req.status == "failed"
 
     asyncio.run(run())
 
 
-def test_commands_target_max_reset(gw):
+def test_commands_target_max_reset_new_party(gw):
     async def run():
         await gw.on_command(["target"], "Maxxo Soundbar")
         assert gw.store.target == "media_player.maxxo_soundbar"
@@ -220,56 +306,188 @@ def test_commands_target_max_reset(gw):
         assert gw.store.target == "media_player.maxxo_soundbar"
         await gw.on_command(["max_per_guest"], "5.0")
         assert gw.store.max_per_guest == 5
-        guest = gw.guest("web_a", "Anna", "Web")
-        await gw.submit(guest, g.Track("1", "A"))
+        guest = web_guest(gw)
+        await gw.submit(guest, g.Track("1", "A"), "Hledání")
         await gw.on_command(["reset"], "PRESS")
-        assert guest.count == 0 and gw.store.recent == []
+        assert guest.count == 0 and guest.last_at == 0
         assert gw.bus.last("party_gateway/state/target") == "Maxxo Soundbar"
+        await gw.on_command(["new_party"], "PRESS")
+        assert gw.store.guests == {} and gw.store.requests == [] and gw.store.total == 0
+        assert gw.bus.last("homeassistant/switch/party_gateway/guest_web_a_allowed/config") == ""
 
     asyncio.run(run())
 
 
 def test_state_persists(gw, tmp_path):
     async def run():
-        guest = gw.guest("web_a", "Anna", "Web")
-        await gw.submit(guest, g.Track("1", "A", "X"))
+        guest = web_guest(gw)
+        await gw.submit(guest, g.Track("1", "A", "X"), "Deezer")
 
     asyncio.run(run())
     again = g.Store(tmp_path / "state.json", gw.cfg)
-    assert again.guests["web_a"].count == 1 and again.total == 1 and again.recent == ["am:1"]
+    assert again.guests["web_a"].count == 1 and again.total == 1
+    r = again.requests[0]
+    assert (r.title, r.source, r.qid, r.status) == ("A", "Deezer", "q1", "playing")
+
+
+def test_old_state_file_loads(tmp_path):
+    (tmp_path / "state.json").write_text(json.dumps({
+        "enabled": True, "target": "media_player.pro_ject_jukebox_e1", "recent": ["am:1"],
+        "guests": [{"gid": "ap_x", "name": "Theo  iPhone", "source": "AirPlay", "count": 2, "allowed": True,
+                    "last_request": "", "last_at": 0}]}))
+    store = g.Store(tmp_path / "state.json", g.Config())
+    assert store.guests["ap_x"].count == 2 and store.requests == []
+
+
+# ---------------------------------------------------------------- fronta MA
+
+
+def test_queue_statuses_follow_music_assistant(gw):
+    async def run():
+        anna, bara = web_guest(gw), web_guest(gw, "web_b", "Bára")
+        await gw.submit(anna, g.Track("1", "A", "X"), "Spotify")  # spustí se
+        await gw.submit(bara, g.Track("2", "B", "Y"), "YouTube Music")
+        assert gw.snap["playing"]["title"] == "A" and [i["title"] for i in gw.snap["upcoming"]] == ["B"]
+        assert statuses(gw) == [("A", "playing"), ("B", "queued")]
+        gw.ha.finish()
+        await gw.refresh_queue()
+        assert statuses(gw) == [("A", "played"), ("B", "playing")]
+        # Theo smaže frontu v MA
+        gw.ha.clear()
+        await gw.refresh_queue()
+        assert statuses(gw) == [("A", "played"), ("B", "played")]
+        anna.last_at -= 31
+        await gw.submit(anna, g.Track("3", "C", "X"), "Spotify")
+        assert gw.ha.services[-1][1] == "media_play" and statuses(gw)[-1] == ("C", "playing")
+
+    asyncio.run(run())
+
+
+def test_removed_from_queue(gw):
+    async def run():
+        gw.ha.player_state = "playing"
+        gw.ha.items.append(gw.ha._item(g.Track("9", "Z", "Q")))
+        gw.ha.ci = 0
+        await gw.submit(web_guest(gw), g.Track("1", "A", "X"), "Spotify")
+        assert statuses(gw) == [("A", "queued")] and gw.store.requests[0].qid == "q2"
+        await gw.refresh_queue()
+        gw.ha.items.pop()  # Theo položku ve frontě smazal
+        await gw.refresh_queue()
+        assert statuses(gw) == [("A", "removed")]
+
+    asyncio.run(run())
+
+
+def test_autoplay_after_queue_ended_does_not_restart_history(gw):
+    """Skončená fronta: „play“ by v MA pustil vše od začátku, proto gateway posune na další položku."""
+    async def run():
+        anna = web_guest(gw)
+        await gw.submit(anna, g.Track("1", "A"), "Hledání")
+        gw.ha.finish()  # A dohrála, fronta skončila
+        assert gw.ha.ended and gw.ha.player_state == "idle"
+        await gw.refresh_queue()
+        assert statuses(gw) == [("A", "played")]
+        bara = web_guest(gw, "web_b", "Bára")
+        ok, msg, req = await gw.submit(bara, g.Track("2", "B"), "Hledání")
+        assert ok and "pouštím" in msg
+        assert gw.ha.services[-1][1] == "media_next_track"
+        assert gw.ha.items[gw.ha.ci]["media_item"]["name"] == "B" and req.status == "playing"
+
+    asyncio.run(run())
+
+
+def test_autoplay_respects_pause_and_switch(gw):
+    async def run():
+        guest = web_guest(gw)
+        await gw.submit(guest, g.Track("1", "A"), "Hledání")
+        assert [s[1] for s in gw.ha.services] == ["media_play"]
+        gw.ha.player_state = "paused"
+        other = web_guest(gw, "web_b", "Bára")
+        await gw.submit(other, g.Track("3", "C"), "Hledání")
+        assert len(gw.ha.services) == 1  # ručně pozastaveno → nespouštět
+        await gw.on_command(["autoplay"], "OFF")
+        gw.ha.player_state = "idle"
+        third = web_guest(gw, "web_c", "Cyril")
+        await gw.submit(third, g.Track("4", "D"), "Hledání")
+        assert len(gw.ha.services) == 1 and gw.bus.last("party_gateway/state/autoplay") == "OFF"
+
+    asyncio.run(run())
+
+
+def test_tv_state(gw):
+    async def run():
+        gw.names["192.168.2.37"] = "Annin iPhone"
+        await capture(gw, "Thunderstruck", "AC/DC")
+        gw.on_airplay("track_id", "316a7653186b6917")
+        web = gw.guest("web_b", channel="Web", person="Bára", ip="192.168.2.50", device="Android")
+        await gw.submit(web, g.Track("333", "Bohemian Rhapsody", "Queen",
+                                     artwork="https://is1-ssl.mzstatic.com/a/100x100bb.jpg"), "Spotify")
+        tv = gw.tv_state()
+        assert tv["playing"]["title"] == "Thunderstruck" and tv["playing"]["by"]["name"] == "Annin iPhone"
+        assert tv["playing"]["by"]["source"] == "AirPlay"  # bez track_id při zachycení
+        q = tv["queue"][0]
+        assert q["title"] == "Bohemian Rhapsody" and q["pos"] == 1 and q["by"]["name"] == "Bára"
+        assert q["by"]["source"] == "Spotify" and q["eta"] > tv["now"]
+        names = [x["name"] for x in tv["guests"]]
+        assert set(names) == {"Annin iPhone", "Bára"}
+        anna = next(x for x in tv["guests"] if x["name"] == "Annin iPhone")
+        assert anna["airplay_now"] and anna["requests"][0]["status"] == "playing"
+        bara = next(x for x in tv["guests"] if x["name"] == "Bára")
+        assert bara["requests"][0]["status_text"] == "Ve frontě" and bara["requests"][0]["pos"] == 1
+        assert gw.store.requests[1].artwork.endswith("/600x600bb.jpg")
+        assert tv["events"][0]["text"].startswith("Bára")
+
+    asyncio.run(run())
 
 
 # ---------------------------------------------------------------- AirPlay
 
 
-def test_airplay_capture_flow(gw):
+def test_airplay_capture_flow(gw, monkeypatch):
+    monkeypatch.setattr(g, "REPLAY_WINDOW", 10.0)
+
     async def run():
-        gw.on_airplay("client_name", "Annin iPhone")
-        gw.on_airplay("client_device_id", "AA:BB:CC:DD:EE:FF")
-        gw.on_airplay("active_start", "")
-        gw.on_airplay("artist", "AC/DC")
-        gw.on_airplay("title", "Thunderstruck")
-        gw.on_airplay("play_start", "")
-        await asyncio.sleep(2.7)
-        assert len(gw.ha.calls) == 1
-        assert gw.ha.calls[0][1].id == "111"
+        gw.on_airplay("track_id", "316a7653186b6917")
+        await capture(gw, "Thunderstruck", "AC/DC", device_id="AA:BB:CC:DD:EE:FF")
+        assert len(gw.ha.calls) == 1 and gw.ha.calls[0][1].id == "111"
         assert gw.bus.last("party_gateway/airplay/remote") == "pause"
         guest = gw.store.guests["ap_aa_bb_cc_dd_ee_ff"]
         assert guest.name == "Annin iPhone" and guest.source == "AirPlay" and guest.count == 1
-        # stejná skladba po pauze/obnovení se znovu nezařadí
+        assert gw.store.requests[0].source == "Apple Music"
+        # opakované metadata těsně po zachycení (pauza, obnovení) → žádný nový pokus
         gw.on_airplay("play_resume", "")
         await asyncio.sleep(2.7)
+        assert len(gw.store.requests) == 1
+
+    asyncio.run(run())
+
+
+def test_airplay_repeated_play_is_new_attempt(gw):
+    """„nezvládám“ pustit několikrát: zařadí se jednou, další pokusy jsou vidět jako odmítnuté."""
+    async def run():
+        await capture(gw, "nezvládám", "GUFRAU & Marie April")
+        assert statuses(gw) == [("nezvládám", "playing")]
+        await asyncio.sleep(1.1)  # po REPLAY_WINDOW
+        gw.on_airplay("play_start", "")
+        await asyncio.sleep(2.7)
         assert len(gw.ha.calls) == 1
+        assert statuses(gw)[-1] == ("nezvládám", "rejected")
+        assert gw.store.requests[-1].reason == "Právě hraje."
+        # po vymazání fronty v MA jde stejná skladba přidat znovu
+        gw.ha.clear()
+        await gw.refresh_queue()
+        gw.store.guests["ap_aa_bb"].last_at -= 31
+        await asyncio.sleep(1.1)
+        gw.on_airplay("play_start", "")
+        await asyncio.sleep(2.7)
+        assert len(gw.ha.calls) == 2 and statuses(gw)[-1] == ("nezvládám", "playing")
 
     asyncio.run(run())
 
 
 def test_airplay_unknown_song_falls_back_to_name(gw):
     async def run():
-        gw.on_airplay("client_name", "Petrův iPhone")
-        gw.on_airplay("title", "Neznámá píseň")
-        gw.on_airplay("artist", "Garážovka")
-        await asyncio.sleep(2.7)
+        await capture(gw, "Neznámá píseň", "Garážovka", name="Petrův iPhone")
         track = gw.ha.calls[0][1]
         assert track.id is None and track.title == "Neznámá píseň" and track.artist == "Garážovka"
 
@@ -278,17 +496,23 @@ def test_airplay_unknown_song_falls_back_to_name(gw):
 
 def test_airplay_new_phone_resets_session(gw):
     async def run():
-        gw.on_airplay("client_name", "Annin iPhone")
-        gw.on_airplay("title", "Thunderstruck")
-        gw.on_airplay("artist", "AC/DC")
-        await asyncio.sleep(2.7)
-        gw.on_airplay("client_name", "Petrův iPhone")
-        gw.on_airplay("title", "Thunderstruck")
-        gw.on_airplay("artist", "AC/DC")
-        await asyncio.sleep(2.7)
-        # druhý host poslal stejnou skladbu → zachyceno, ale odmítnuto jako duplicita
+        await capture(gw, "Thunderstruck", "AC/DC")
+        await capture(gw, "Thunderstruck", "AC/DC", ip="192.168.2.40", device_id="CC:DD", name="Petrův iPhone")
+        # druhý host poslal stejnou skladbu → zachyceno, ale odmítnuto (právě hraje)
         assert len(gw.ha.calls) == 1
-        assert "Petr" in gw.store.last_event and "zařazená" in gw.store.last_event
+        assert "Petrův iPhone" in gw.store.last_event and "právě hraje" in gw.store.last_event
+
+    asyncio.run(run())
+
+
+def test_web_and_airplay_from_same_phone_merge(gw):
+    async def run():
+        gw.names["192.168.2.37"] = "Annin iPhone"
+        await capture(gw, "Thunderstruck", "AC/DC")
+        web = gw.guest("web_zz", channel="Web", person="Anna", ip="192.168.2.37", device="iPhone")
+        assert web.gid == "ap_aa_bb" and web.source == "AirPlay + Web" and web.person == "Anna"
+        assert gw.guest("web_zz", channel="Web").gid == "ap_aa_bb"
+        assert len(gw.store.guests) == 1
 
     asyncio.run(run())
 
@@ -298,10 +522,12 @@ def test_airplay_new_phone_resets_session(gw):
 
 def test_discovery_and_guest_removal(gw):
     async def run():
-        gw.guest("web_a", "Anna", "Web")
+        web_guest(gw)
         gw.publish_discovery()
         topics = {t for t, p, r in gw.bus.published if t.endswith("/config") and p}
         assert "homeassistant/select/party_gateway/target/config" in topics
+        assert "homeassistant/button/party_gateway/new_party/config" in topics
+        assert "homeassistant/sensor/party_gateway/queue/config" in topics
         assert "homeassistant/switch/party_gateway/guest_web_a_allowed/config" in topics
         cfg = json.loads(gw.bus.last("homeassistant/select/party_gateway/target/config"))
         assert cfg["options"] == ["Maxxo Soundbar", "Pro-Ject Jukebox E1"]
@@ -324,25 +550,56 @@ def test_web_flow(gw):
             assert r.status == 200 and "🎉 Party" in await r.text()
             assert "pg_guest" in r.cookies
             r = await client.post("/api/lookup", json={"q": "Yesterday"})
-            assert (await r.json())["results"][0]["id"] == "222"
+            data = await r.json()
+            assert data["results"][0]["id"] == "222" and data["source"] == "Hledání"
             r = await client.post("/api/lookup", json={"q": "koukni https://open.spotify.com/track/x"})
-            assert (await r.json())["results"][0]["title"] == "Bohemian Rhapsody"
+            data = await r.json()
+            assert data["results"][0]["title"] == "Bohemian Rhapsody" and data["source"] == "Spotify"
             r = await client.post("/api/lookup", json={"q": "https://example.com/x"})
             assert r.status == 422
             r = await client.post("/api/request", json={"id": "333", "title": "Bohemian Rhapsody", "artist": "Queen"})
             assert r.status == 400  # bez jména
-            r = await client.post("/api/request",
-                                  json={"id": "333", "title": "Bohemian Rhapsody", "artist": "Queen", "name": "Jakub"})
+            r = await client.post("/api/request", json={
+                "id": "333", "title": "Bohemian Rhapsody", "artist": "Queen", "name": "  Jakub ",
+                "artwork": "https://is1-ssl.mzstatic.com/a/100x100bb.jpg"})
             data = await r.json()
             assert data["ok"] and data["count"] == 1
+            req = gw.store.requests[-1]
+            assert req.source == "Spotify" and req.artwork.endswith("600x600bb.jpg")
             r = await client.get("/api/status")
-            assert (await r.json())["name"] == "Jakub"
+            st = await r.json()
+            assert st["name"] == "Jakub" and st["mine"][0]["title"] == "Bohemian Rhapsody"
             r = await client.post("/api/request", data="{nejson", headers={"Content-Type": "application/json"})
             assert r.status == 400
+            r = await client.get("/tv")
+            assert r.status == 200 and "api/tv" in await r.text()
+            r = await client.get("/", headers={"X-Ingress-Path": "/api/hassio_ingress/abc"})
+            assert "api/tv" in await r.text()  # HA panel = TV přehled
+            r = await client.get("/api/tv")
+            tv = await r.json()
+            assert tv["playing"]["title"] == "Bohemian Rhapsody" and tv["guests"][0]["name"] == "Jakub"
         finally:
             await client.close()
 
     asyncio.run(run())
+
+
+def test_qr_svg(monkeypatch):
+    svg = g.qr_svg("http://192.168.0.186:8099/")
+    assert svg.startswith("<svg") and "viewBox" in svg
+
+
+def test_helpers():
+    assert m.pretty_host("Theo--iPhone-19-Pro.local") == "Theo iPhone 19 Pro"
+    assert m.source_from_url("https://music.youtube.com/watch?v=x") == "YouTube Music"
+    assert m.source_from_url("https://youtu.be/x") == "YouTube"
+    assert m.source_from_url("https://spotify.link/abc") == "Spotify"
+    assert m.source_from_url("https://tidal.com/browse/track/1") == "Tidal"
+    assert m.device_from_user_agent("Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X)") == "iPhone"
+    assert m.device_from_user_agent("Mozilla/5.0 (Linux; Android 15; Pixel 9)") == "Android"
+    assert m.big_artwork("https://x/a/100x100bb.jpg") == "https://x/a/600x600bb.jpg"
+    v = m.queue_item_view({"queue_item_id": "q", "name": "A - B", "duration": None, "media_item": None})
+    assert (v["title"], v["artist"], v["duration"]) == ("B", "A", 0)
 
 
 def test_shairport_conf():
@@ -481,19 +738,6 @@ def test_avahi_browse_parsing():
     assert found[0]["address"] == "192.168.0.186" and found[0]["port"] == "5100"
 
 
-def test_airplay_from_ha_host_is_ignored(gw, monkeypatch):
-    monkeypatch.setattr(g, "HOST_IP", "192.168.0.186")
-
-    async def run():
-        gw.on_airplay("client_ip", "192.168.0.186")
-        gw.on_airplay("title", "Thunderstruck")
-        gw.on_airplay("artist", "AC/DC")
-        await asyncio.sleep(2.7)
-        assert gw.ha.calls == [] and gw.store.guests == {}
-
-    asyncio.run(run())
-
-
 def test_ma_players_and_host_names():
     found = m.ma_players(STATES, exclude_names={"🎉 Party"})
     assert found == {"media_player.maxxo_soundbar": "Maxxo Soundbar",
@@ -507,26 +751,24 @@ def test_ma_players_and_host_names():
     assert m.pretty_host("Annas-iPhone-2.local.") == "Annas iPhone"
 
 
-def test_default_target_and_autoplay(gw):
-    assert gw.store.target == "media_player.pro_ject_jukebox_e1"
-    assert gw.bus.last("party_gateway/state/target") == "Pro-Ject Jukebox E1"
+def test_old_receiver_names_excluded(tmp_path):
+    cfg = g.Config(party_name="Party Platform Remix")
+    store = g.Store(tmp_path / "state.json", cfg)
+    store.own_names.append(cfg.party_name)
+    gateway = g.Gateway(cfg, store, FakeHA(), FakeResolver())
+    gateway.bus = FakeBus()
+    asyncio.run(gateway.refresh_players())
+    assert "media_player.party" not in gateway.players  # „🎉 Party“ = dřívější jméno přijímače
+    store.save()
+    assert "Party Platform Remix" in g.Store(tmp_path / "state.json", cfg).own_names
+
+
+def test_airplay_from_ha_host_is_ignored(gw, monkeypatch):
+    monkeypatch.setattr(g, "HOST_IP", "192.168.0.186")
 
     async def run():
-        guest = gw.guest("web_a", "Anna", "Web")
-        await gw.submit(guest, g.Track("1", "A"))
-        assert gw.ha.services == [("media_player", "media_play", {"entity_id": "media_player.pro_ject_jukebox_e1"})]
-        gw.ha.player_state = "playing"
-        guest.last_at -= 31
-        await gw.submit(guest, g.Track("2", "B"))
-        gw.ha.player_state = "paused"
-        other = gw.guest("web_b", "Bára", "Web")
-        await gw.submit(other, g.Track("3", "C"))
-        assert len(gw.ha.services) == 1  # hraje nebo ručně pozastaveno → nespouštět
-        await gw.on_command(["autoplay"], "OFF")
-        gw.ha.player_state = "idle"
-        third = gw.guest("web_c", "Cyril", "Web")
-        await gw.submit(third, g.Track("4", "D"))
-        assert len(gw.ha.services) == 1 and gw.bus.last("party_gateway/state/autoplay") == "OFF"
+        await capture(gw, "Thunderstruck", "AC/DC", ip="192.168.0.186")
+        assert gw.ha.calls == [] and gw.store.guests == {}
 
     asyncio.run(run())
 
@@ -540,18 +782,6 @@ def test_airplay_guest_named_from_mdns(gw):
         gw.on_airplay("artist", "AC/DC")
         await asyncio.sleep(2.7)
         guest = gw.store.guests["ap_192_168_2_37"]
-        assert guest.name == "Theodors iPhone"
+        assert guest.name == "Theodors iPhone" and guest.device == "iPhone"
 
     asyncio.run(run())
-
-
-def test_old_receiver_names_excluded(tmp_path):
-    cfg = g.Config(party_name="Party Platform Remix")
-    store = g.Store(tmp_path / "state.json", cfg)
-    store.own_names.append(cfg.party_name)
-    gateway = g.Gateway(cfg, store, FakeHA(), FakeResolver())
-    gateway.bus = FakeBus()
-    asyncio.run(gateway.refresh_players())
-    assert "media_player.party" not in gateway.players  # „🎉 Party“ = dřívější jméno přijímače
-    store.save()
-    assert "Party Platform Remix" in g.Store(tmp_path / "state.json", cfg).own_names

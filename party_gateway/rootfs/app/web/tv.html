@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{PARTY_NAME}} – fronta</title>
+<link rel="icon" href="data:,">
+<style>
+/* Party Gateway TV {{VERSION}} – psáno pro starší prohlížeč Samsung Tizen (Chromium ~69):
+   žádné flex-gap, aspect-ratio, inset, clamp(), :is(), ?. ani ?? */
+:root {
+  --bg: #000;
+  --card: rgba(28, 28, 30, 0.82);
+  --card-2: rgba(44, 44, 46, 0.72);
+  --sep: rgba(84, 84, 88, 0.45);
+  --text: #fff;
+  --text-2: rgba(235, 235, 245, 0.62);
+  --text-3: rgba(235, 235, 245, 0.34);
+  --blue: #0a84ff;
+  --green: #30d158;
+  --red: #ff453a;
+  --orange: #ff9f0a;
+  --pink: #ff375f;
+  --purple: #bf5af2;
+  --radius: 1.25vw;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SamsungOneUI", "SamsungOne", "Samsung Sans",
+    Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 1vw;
+  -webkit-font-smoothing: antialiased;
+}
+#glow {
+  position: fixed; left: 0; top: 0; width: 100%; height: 100%; z-index: 0; overflow: hidden; opacity: 0.55;
+  -webkit-transition: opacity 1.2s; transition: opacity 1.2s;
+}
+#glow img {
+  position: absolute; left: -10%; top: -30%; width: 70%; height: 160%; object-fit: cover;
+  -webkit-filter: blur(6vw) saturate(1.6); filter: blur(6vw) saturate(1.6);
+}
+#glow:after {
+  content: ""; position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+  background: -webkit-linear-gradient(left, rgba(0,0,0,0.25), rgba(0,0,0,0.88) 55%, #000);
+  background: linear-gradient(90deg, rgba(0,0,0,0.25), rgba(0,0,0,0.88) 55%, #000);
+}
+#app {
+  position: relative; z-index: 1; height: 100%;
+  display: grid; grid-template-columns: 25vw 1fr 27vw; grid-template-rows: 3.6vw 1fr 2.4vw;
+  grid-column-gap: 1.6vw; grid-row-gap: 1vw; padding: 1.2vw 2vw 0.9vw;
+}
+header { grid-column: 1 / 4; display: flex; align-items: center; justify-content: space-between; }
+.brand { display: flex; align-items: center; }
+.brand h1 { font-size: 1.9vw; font-weight: 700; letter-spacing: -0.02em; }
+.brand .sub { margin-left: 1.2vw; font-size: 1.15vw; color: var(--text-2); }
+.live { display: inline-block; width: 0.7vw; height: 0.7vw; border-radius: 50%; background: var(--green);
+  margin-right: 0.6vw; box-shadow: 0 0 0.8vw var(--green); }
+.live.off { background: var(--red); box-shadow: 0 0 0.8vw var(--red); }
+.clock { font-size: 1.9vw; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.hdr-right { display: flex; align-items: center; }
+.hdr-right .speaker { font-size: 1.1vw; color: var(--text-2); margin-right: 1.6vw; }
+
+/* ---- teď hraje */
+#now { display: flex; flex-direction: column; min-height: 0; }
+#now > * { -webkit-flex-shrink: 0; flex-shrink: 0; }
+.art-wrap { position: relative; width: 25vw; height: 25vw; border-radius: 1.4vw; overflow: hidden;
+  background: var(--card-2); box-shadow: 0 1.6vw 4vw rgba(0,0,0,0.6); }
+.art-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.art-ph { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: flex; align-items: center;
+  justify-content: center; font-size: 8vw; color: var(--text-3); }
+.np-label { margin-top: 1.2vw; font-size: 0.95vw; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--text-2); }
+.np-title { margin-top: 0.3vw; font-size: 2.1vw; font-weight: 700; letter-spacing: -0.02em; line-height: 1.18;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.np-artist { margin-top: 0.2vw; font-size: 1.4vw; color: var(--text-2); white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+.bar { margin-top: 0.9vw; height: 0.42vw; border-radius: 0.21vw; background: rgba(255,255,255,0.16); overflow: hidden; }
+.bar i { display: block; height: 100%; width: 0; background: #fff; border-radius: 0.21vw; }
+.times { margin-top: 0.45vw; display: flex; justify-content: space-between; font-size: 0.95vw; color: var(--text-3);
+  font-variant-numeric: tabular-nums; }
+.by { margin-top: 0.8vw; display: flex; align-items: center; min-height: 2vw; }
+
+.join { margin-top: auto; display: flex; align-items: center; background: var(--card); border-radius: var(--radius);
+  padding: 0.8vw 1vw; }
+.join .qr { width: 5.8vw; height: 5.8vw; background: #fff; border-radius: 0.6vw; padding: 0.35vw; margin-right: 1.2vw;
+  -webkit-flex-shrink: 0; flex-shrink: 0; }
+.join .qr img { width: 100%; height: 100%; display: block; }
+.join h3 { font-size: 1.1vw; font-weight: 700; }
+.join p { margin-top: 0.3vw; font-size: 0.92vw; color: var(--text-2); line-height: 1.35; }
+.join b { color: var(--text); font-weight: 600; }
+
+/* ---- panely */
+.panel { background: var(--card); border-radius: var(--radius); min-height: 0; display: flex; flex-direction: column;
+  overflow: hidden; }
+.panel-h { display: flex; align-items: baseline; justify-content: space-between; padding: 1.2vw 1.4vw 0.8vw; }
+.panel-h h2 { font-size: 1.55vw; font-weight: 700; letter-spacing: -0.01em; }
+.panel-h span { font-size: 1vw; color: var(--text-2); }
+.scroll { -webkit-flex: 1; flex: 1; min-height: 0; overflow: hidden; padding: 0 0.6vw 0.6vw;
+  -webkit-mask-image: -webkit-linear-gradient(top, #000 88%, transparent);
+  mask-image: linear-gradient(180deg, #000 88%, transparent); }
+
+/* ---- fronta */
+.row { display: flex; align-items: center; padding: 0.62vw 0.8vw; border-radius: 0.9vw; }
+.row + .row { margin-top: 0.12vw; }
+.row.next { background: rgba(10,132,255,0.16); }
+.pos { width: 2.2vw; font-size: 1.2vw; font-weight: 600; color: var(--text-3); text-align: center;
+  font-variant-numeric: tabular-nums; -webkit-flex-shrink: 0; flex-shrink: 0; }
+.row.next .pos { color: var(--blue); }
+.thumb { width: 3.7vw; height: 3.7vw; border-radius: 0.5vw; background: var(--card-2); object-fit: cover;
+  margin: 0 1vw 0 0.5vw; -webkit-flex-shrink: 0; flex-shrink: 0; display: block; }
+.meta { -webkit-flex: 1; flex: 1; min-width: 0; }
+.t1 { font-size: 1.22vw; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.t2 { margin-top: 0.18vw; font-size: 1.02vw; color: var(--text-2); white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+.right { margin-left: 1vw; text-align: right; -webkit-flex-shrink: 0; flex-shrink: 0; max-width: 15vw; }
+.eta { font-size: 1.05vw; font-weight: 600; font-variant-numeric: tabular-nums; }
+.eta small { font-size: 0.86vw; font-weight: 400; color: var(--text-3); margin-left: 0.3vw; }
+.who { margin-top: 0.3vw; display: flex; justify-content: flex-end; align-items: center; }
+.empty { padding: 3vw 2vw; text-align: center; color: var(--text-2); font-size: 1.2vw; line-height: 1.5; }
+.empty b { color: var(--text); }
+.more { padding: 0.8vw; text-align: center; color: var(--text-3); font-size: 1vw; }
+
+/* ---- čipy */
+.chip { display: inline-flex; align-items: center; max-width: 100%; padding: 0.22vw 0.7vw 0.22vw 0.4vw;
+  border-radius: 2vw; background: rgba(118,118,128,0.24); font-size: 0.9vw; font-weight: 600; white-space: nowrap; }
+.chip svg { width: 1.05vw; height: 1.05vw; margin-right: 0.35vw; -webkit-flex-shrink: 0; flex-shrink: 0; }
+.chip span { overflow: hidden; text-overflow: ellipsis; }
+.src { display: inline-flex; align-items: center; margin-left: 0.45vw; font-size: 0.86vw; color: var(--text-2);
+  white-space: nowrap; }
+.src i { display: inline-block; width: 0.55vw; height: 0.55vw; border-radius: 50%; margin-right: 0.3vw;
+  background: var(--text-3); }
+.by .chip { font-size: 1.05vw; padding: 0.3vw 0.9vw 0.3vw 0.5vw; }
+.by .chip svg { width: 1.25vw; height: 1.25vw; }
+.by .src { font-size: 1.02vw; margin-left: 0.7vw; }
+.by .src i { width: 0.65vw; height: 0.65vw; }
+
+/* ---- hosté */
+.guest { margin: 0 0.6vw 0.9vw; padding: 0.95vw 1vw 0.6vw; border-radius: 1vw; background: rgba(44,44,46,0.55); }
+.g-h { display: flex; align-items: center; }
+.g-ico { width: 2.3vw; height: 2.3vw; border-radius: 0.6vw; background: rgba(118,118,128,0.3); display: flex;
+  align-items: center; justify-content: center; margin-right: 0.8vw; -webkit-flex-shrink: 0; flex-shrink: 0; }
+.g-ico svg { width: 1.35vw; height: 1.35vw; }
+.g-name { font-size: 1.22vw; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.g-sub { margin-top: 0.12vw; font-size: 0.9vw; color: var(--text-2); white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+.g-live { margin-left: auto; padding-left: 0.6vw; font-size: 0.82vw; font-weight: 700; color: var(--green);
+  white-space: nowrap; }
+.g-live .live { width: 0.5vw; height: 0.5vw; margin-right: 0.35vw; }
+.g-req { display: flex; align-items: center; margin-top: 0.55vw; }
+.g-req img, .g-req .ph { width: 2.3vw; height: 2.3vw; border-radius: 0.35vw; object-fit: cover; margin-right: 0.7vw;
+  background: var(--card-2); -webkit-flex-shrink: 0; flex-shrink: 0; display: block; }
+.g-req .t1 { font-size: 0.98vw; }
+.g-req .t2 { font-size: 0.84vw; margin-top: 0.1vw; }
+.st { margin-left: 0.6vw; font-size: 0.8vw; font-weight: 700; padding: 0.18vw 0.55vw; border-radius: 1vw;
+  white-space: nowrap; -webkit-flex-shrink: 0; flex-shrink: 0; }
+.st.playing { background: rgba(48,209,88,0.2); color: var(--green); }
+.st.queued { background: rgba(10,132,255,0.2); color: #64b5ff; }
+.st.played, .st.skipped, .st.removed { background: rgba(118,118,128,0.22); color: var(--text-2); }
+.st.rejected, .st.failed { background: rgba(255,69,58,0.18); color: #ff8a80; }
+.dim { opacity: 0.55; }
+
+/* ---- spodní lišta */
+footer { grid-column: 1 / 4; display: flex; align-items: center; font-size: 1.05vw; color: var(--text-2);
+  white-space: nowrap; overflow: hidden; }
+footer .ev { overflow: hidden; text-overflow: ellipsis; }
+footer .ev b { color: var(--text); font-weight: 600; }
+footer .ver { margin-left: auto; padding-left: 2vw; color: var(--text-3); font-size: 0.85vw; }
+.banner { grid-column: 1 / 4; }
+
+@media (max-aspect-ratio: 1/1) {
+  /* telefon na výšku: stejný vzhled, jen zvětšený (vše je ve vw) */
+  html, body { overflow: auto; height: auto; }
+  #app { display: block; height: auto; padding: 1.2vw; zoom: 2.5; }
+  .scroll { -webkit-flex: none; flex: none; }
+  header, #now, .panel, footer { margin-bottom: 1.4vw; }
+  .art-wrap { width: 37.6vw; height: 37.6vw; }
+  .join { margin-top: 1.4vw; }
+  .scroll { -webkit-mask-image: none; mask-image: none; }
+  .panel, .scroll { overflow: visible; }
+  .right { max-width: 16vw; }
+}
+</style>
+</head>
+<body>
+<div id="glow"><img id="glowImg" alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></div>
+<div id="app">
+  <header>
+    <div class="brand"><span class="live" id="live"></span><h1>{{PARTY_NAME}}</h1><span class="sub" id="sub">Hudební fronta</span></div>
+    <div class="hdr-right"><span class="speaker" id="speaker"></span><span class="clock" id="clock">--:--</span></div>
+  </header>
+
+  <section id="now">
+    <div class="art-wrap"><div class="art-ph" id="artPh">♪</div><img id="art" alt="" style="display:none"></div>
+    <div class="np-label" id="npLabel">Teď hraje</div>
+    <div class="np-title" id="npTitle">Nic nehraje</div>
+    <div class="np-artist" id="npArtist">&nbsp;</div>
+    <div class="bar"><i id="bar"></i></div>
+    <div class="times"><span id="tPos">0:00</span><span id="tDur">0:00</span></div>
+    <div class="by" id="npBy"></div>
+    <div class="join">
+      <div class="qr" id="qrBox"><img id="qr" alt="" src="qr.svg"></div>
+      <div>
+        <h3>Pošli svoji písničku</h3>
+        <p>V telefonu pusť skladbu přes AirPlay na <b id="joinAp">{{PARTY_NAME}}</b><br>nebo otevři <b id="joinUrl"></b></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-h"><h2>Fronta</h2><span id="qCount"></span></div>
+    <div class="scroll" id="queue"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-h"><h2>Hosté</h2><span id="gCount"></span></div>
+    <div class="scroll" id="guests"></div>
+  </section>
+
+  <footer><span class="ev" id="events"></span><span class="ver">Party Gateway {{VERSION}}</span></footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var API = "api/tv";
+  var state = null, fetchedAt = 0, lastOk = 0;
+  var cache = { queue: "", guests: "", now: "", events: "" };
+
+  var SRC = {
+    "Apple Music": "#fa2d48", "Spotify": "#1ed760", "YouTube Music": "#ff0033", "YouTube": "#ff0033",
+    "Deezer": "#a238ff", "SoundCloud": "#ff5500", "Tidal": "#e5e5ea", "Amazon Music": "#25d1da",
+    "AirPlay": "#e5e5ea", "Hledání": "#0a84ff"
+  };
+  var ICON = {
+    iPhone: '<rect x="7" y="2" width="10" height="20" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="10" y="4.2" width="4" height="1.2" rx=".6" fill="currentColor"/>',
+    iPad: '<rect x="4" y="2" width="16" height="20" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="19.2" r=".9" fill="currentColor"/>',
+    Mac: '<rect x="3" y="4" width="18" height="12" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M1.5 19h21" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+    Android: '<rect x="7" y="2" width="10" height="20" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10.5 19.5h3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
+    web: '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 12h18M12 3c2.6 2.5 3.8 5.6 3.8 9s-1.2 6.5-3.8 9c-2.6-2.5-3.8-5.6-3.8-9S9.4 5.5 12 3z" fill="none" stroke="currentColor" stroke-width="1.5"/>',
+    airplay: '<path d="M6 17H4.5A1.5 1.5 0 0 1 3 15.5v-10A1.5 1.5 0 0 1 4.5 4h15A1.5 1.5 0 0 1 21 5.5v10a1.5 1.5 0 0 1-1.5 1.5H18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M12 14l5 6H7z" fill="currentColor"/>',
+    ma: '<path d="M9 18V6l11-2v12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="6.5" cy="18" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="17.5" cy="16" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/>'
+  };
+
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function icon(name) {
+    return '<svg viewBox="0 0 24 24">' + (ICON[name] || ICON.iPhone) + "</svg>";
+  }
+  function deviceIcon(dev, channels) {
+    if (ICON[dev]) return icon(dev);
+    if (channels && channels.indexOf("AirPlay") === 0) return icon("airplay");
+    return icon("web");
+  }
+  function pad(n) { return (n < 10 ? "0" : "") + n; }
+  function clock(ts) { var d = new Date(ts * 1000); return d.getHours() + ":" + pad(d.getMinutes()); }
+  function dur(s) { s = Math.max(0, Math.round(s || 0)); return Math.floor(s / 60) + ":" + pad(s % 60); }
+  function img(url, cls) {
+    return url ? '<img class="' + cls + '" src="' + esc(url) + '" alt="">' : '<div class="' + cls + ' ph"></div>';
+  }
+  function srcTag(source) {
+    if (!source) return "";
+    var c = SRC[source] || "#8e8e93";
+    return '<span class="src"><i style="background:' + c + '"></i>' + esc(source) + "</span>";
+  }
+  function whoChip(by) {
+    if (!by) return '<span class="chip">' + icon("ma") + "<span>Music Assistant</span></span>";
+    var n = by.person ? by.person + " · " + by.name : by.name;
+    return '<span class="chip">' + deviceIcon(by.device, by.channels) + "<span>" + esc(n) + "</span></span>";
+  }
+  function plural(n, a, b, c) { return n === 1 ? a : (n >= 2 && n <= 4 ? b : c); }
+
+  function renderNow(s) {
+    var p = s.playing;
+    var key = p ? p.id + "|" + p.paused + "|" + (p.by ? p.by.gid : "") : "none|" + (s.queue.length ? s.queue[0].id : "");
+    if (key === cache.now) return;
+    cache.now = key;
+    var art = $("art"), ph = $("artPh"), glow = $("glowImg");
+    if (p) {
+      $("npLabel").textContent = p.paused ? "Pozastaveno" : "Teď hraje";
+      $("npTitle").textContent = p.title || "Neznámá skladba";
+      $("npArtist").textContent = p.artist || " ";
+      if (p.image) {
+        art.src = p.image; art.style.display = "block"; ph.style.display = "none"; glow.src = p.image;
+        $("glow").style.opacity = "0.55";
+      } else {
+        art.style.display = "none"; ph.style.display = "flex"; $("glow").style.opacity = "0";
+      }
+      $("npBy").innerHTML = (p.by ? "<span style=\"color:var(--text-2);margin-right:0.7vw;font-size:1.02vw\">Přidal(a)</span>" : "") +
+        whoChip(p.by) + srcTag(p.by ? p.by.source : "");
+    } else {
+      $("npLabel").textContent = s.queue.length ? "Za chvíli" : "Ticho";
+      $("npTitle").textContent = s.queue.length ? (s.queue[0].title || "Další skladba") : "Nic nehraje";
+      $("npArtist").textContent = s.queue.length ? (s.queue[0].artist || " ") : "Pošli první písničku";
+      art.style.display = "none"; ph.style.display = "flex"; $("glow").style.opacity = "0";
+      $("npBy").innerHTML = "";
+      $("bar").style.width = "0";
+      $("tPos").textContent = "0:00"; $("tDur").textContent = "0:00";
+    }
+  }
+
+  function renderQueue(s) {
+    var key = JSON.stringify([s.queue, s.more, s.ok, s.error, s.state]);
+    if (key === cache.queue) return;
+    cache.queue = key;
+    var n = s.queue.length + (s.more || 0);
+    $("qCount").textContent = n ? n + " " + plural(n, "skladba", "skladby", "skladeb") : "";
+    if (!s.ok) {
+      $("queue").innerHTML = '<div class="empty">Fronta Music Assistanta teď není dostupná.<br>' + esc(s.error) + "</div>";
+      return;
+    }
+    if (!s.queue.length) {
+      $("queue").innerHTML = '<div class="empty">Fronta je prázdná.<br>Pusť v telefonu skladbu přes AirPlay na <b>' +
+        esc(s.join.airplay) + "</b><br>nebo pošli odkaz ze Spotify, YouTube či Apple Music na webu.</div>";
+      return;
+    }
+    var h = "";
+    for (var i = 0; i < s.queue.length && i < 25; i++) {
+      var q = s.queue[i];
+      var eta = q.eta ? clock(q.eta) + "<small>" + (q.eta - s.now < 60 ? "teď" : "za " + Math.round((q.eta - s.now) / 60) + " min") + "</small>"
+        : "<small style=\"margin:0\">další</small>";
+      h += '<div class="row' + (i === 0 ? " next" : "") + '"><div class="pos">' + q.pos + "</div>" + img(q.image, "thumb") +
+        '<div class="meta"><div class="t1">' + esc(q.title) + '</div><div class="t2">' + esc(q.artist || q.album || "") + "</div></div>" +
+        '<div class="right"><div class="eta">' + eta + '</div><div class="who">' + whoChip(q.by) + srcTag(q.by ? q.by.source : "") + "</div></div></div>";
+    }
+    if (s.more) h += '<div class="more">a dalších ' + s.more + " ve frontě</div>";
+    $("queue").innerHTML = h;
+  }
+
+  function renderGuests(s) {
+    var key = JSON.stringify(s.guests);
+    if (key === cache.guests) return;
+    cache.guests = key;
+    var n = s.guests.length;
+    $("gCount").textContent = n ? n + " " + plural(n, "připojený", "připojení", "připojených") : "";
+    if (!n) {
+      $("guests").innerHTML = '<div class="empty">Zatím nikdo nic neposlal.</div>';
+      return;
+    }
+    var h = "";
+    for (var i = 0; i < s.guests.length; i++) {
+      var g = s.guests[i];
+      var sub = [];
+      if (g.person) sub.push(g.person);
+      sub.push(g.channels);
+      sub.push(g.count + "/" + g.max + " " + plural(g.max, "skladba", "skladby", "skladeb"));
+      if (!g.allowed) sub.push("zablokováno");
+      h += '<div class="guest"><div class="g-h"><div class="g-ico">' + deviceIcon(g.device, g.channels) + '</div>' +
+        '<div class="meta"><div class="g-name">' + esc(g.name) + '</div><div class="g-sub">' + esc(sub.join(" · ")) + "</div></div>" +
+        (g.airplay_now ? '<div class="g-live"><span class="live"></span>AirPlay</div>' : "") + "</div>";
+      // nejdřív to, co ještě hraje / čeká, pak historie (nejnovější nahoře)
+      var reqs = g.requests.slice().reverse();
+      var open = [], rest = [];
+      for (var j = 0; j < reqs.length; j++) (reqs[j].status === "playing" || reqs[j].status === "queued" ? open : rest).push(reqs[j]);
+      open.sort(function (a, b) { return (a.status === "playing" ? -1 : a.pos || 99) - (b.status === "playing" ? -1 : b.pos || 99); });
+      var list = open.concat(rest).slice(0, 4);
+      for (var k = 0; k < list.length; k++) {
+        var r = list[k];
+        var st = r.status === "queued" && r.pos ? "Ve frontě #" + r.pos : r.status_text;
+        var line2 = r.artist || "";
+        h += '<div class="g-req' + (r.status === "played" || r.status === "skipped" || r.status === "removed" ? " dim" : "") + '">' +
+          img(r.image, "") + '<div class="meta"><div class="t1">' + esc(r.title) + '</div><div class="t2">' + esc(line2) +
+          srcTag(r.source) + (r.reason && (r.status === "rejected" || r.status === "failed") ? " · " + esc(r.reason) : "") +
+          '</div></div><span class="st ' + r.status + '">' + esc(st) + "</span></div>";
+      }
+      h += "</div>";
+    }
+    $("guests").innerHTML = h;
+  }
+
+  function renderEvents(s) {
+    var e = s.events[0];
+    var key = e ? e.at + e.text : "";
+    if (key === cache.events) return;
+    cache.events = key;
+    $("events").innerHTML = e ? "<b>" + clock(e.at) + "</b>&nbsp;&nbsp;" + esc(e.text) : "";
+  }
+
+  function render() {
+    var s = state;
+    if (!s) return;
+    $("speaker").textContent = "🔊 " + s.target;
+    $("joinUrl").textContent = (s.join.url || "").replace("http://", "");
+    $("sub").textContent = s.enabled ? "Hudební fronta" : "Přidávání je pozastavené";
+    renderNow(s); renderQueue(s); renderGuests(s); renderEvents(s);
+  }
+
+  function tick() {
+    var now = new Date();
+    $("clock").textContent = now.getHours() + ":" + pad(now.getMinutes());
+    $("live").className = Date.now() - lastOk < 15000 ? "live" : "live off";
+    var s = state;
+    if (s && s.playing) {
+      var p = s.playing;
+      var pos = p.elapsed + (p.paused ? 0 : (Date.now() - fetchedAt) / 1000);
+      if (p.duration) pos = Math.min(pos, p.duration);
+      $("bar").style.width = (p.duration ? Math.min(100, pos / p.duration * 100) : 0) + "%";
+      $("tPos").textContent = dur(pos);
+      $("tDur").textContent = p.duration ? "-" + dur(p.duration - pos) : "";
+    }
+  }
+
+  function poll() {
+    var xhr = new XMLHttpRequest();
+    xhr.open("GET", API + "?t=" + Date.now(), true);
+    xhr.timeout = 8000;
+    xhr.onload = function () {
+      if (xhr.status === 200) {
+        try { state = JSON.parse(xhr.responseText); fetchedAt = Date.now(); lastOk = fetchedAt; render(); tick(); } catch (e) {}
+      }
+      setTimeout(poll, 3000);
+    };
+    xhr.onerror = xhr.ontimeout = function () { setTimeout(poll, 5000); };
+    xhr.send();
+  }
+
+  $("qr").onerror = function () { $("qrBox").style.display = "none"; };
+  setInterval(tick, 500);
+  poll();
+})();
+</script>
+</body>
+</html>

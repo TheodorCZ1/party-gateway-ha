@@ -393,4 +393,98 @@ def pretty_host(host: str) -> str:
     if name.lower().endswith(".local"):
         name = name[: -len(".local")]
     name = re.sub(r"-\d+$", "", name)  # Annas-iPhone-2 → Annas-iPhone
-    return name.replace("-", " ").strip()
+    return " ".join(name.replace("-", " ").split())
+
+
+
+# ---------------------------------------------------------------- zdroje, zařízení, fronta MA
+
+_SOURCE_BY_KIND = {
+    "apple": "Apple Music",
+    "spotify": "Spotify",
+    "deezer": "Deezer",
+    "soundcloud": "SoundCloud",
+}
+
+
+def source_from_url(url: str) -> str:
+    """Název služby, ze které host poslal odkaz."""
+    kind, _ = classify_url(url)
+    if kind == "youtube":
+        return "YouTube Music" if "music.youtube.com" in url.lower() else "YouTube"
+    if kind in _SOURCE_BY_KIND:
+        return _SOURCE_BY_KIND[kind]
+    host = urlparse(url).netloc.lower().split(":")[0]
+    if "tidal" in host:
+        return "Tidal"
+    if "amazon" in host:
+        return "Amazon Music"
+    if "spotify" in host:
+        return "Spotify"
+    if "deezer" in host:
+        return "Deezer"
+    return host.removeprefix("www.") or "Odkaz"
+
+
+KNOWN_SOURCES = (
+    "Apple Music", "Spotify", "YouTube Music", "YouTube", "Deezer", "SoundCloud", "Tidal",
+    "Amazon Music", "Hledání", "AirPlay",
+)
+
+
+def device_from_user_agent(ua: str) -> str:
+    """Typ zařízení z User-Agent webového prohlížeče hosta."""
+    ua = ua or ""
+    for needle, label in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"),
+                          ("Macintosh", "Mac"), ("Windows", "Windows"), ("Linux", "Linux")):
+        if needle in ua:
+            return label
+    return "Prohlížeč"
+
+
+def device_from_airplay(model: str, name: str) -> str:
+    """Typ zařízení z AirPlay modelu (iPhone16,2) nebo z jeho jména."""
+    for text in (model or "", name or ""):
+        low = text.lower()
+        for needle, label in (("iphone", "iPhone"), ("ipad", "iPad"), ("macbook", "Mac"),
+                              ("imac", "Mac"), ("mac", "Mac"), ("ipod", "iPod")):
+            if needle in low:
+                return label
+    return "AirPlay"
+
+
+def queue_item_view(item: dict) -> dict:
+    """Položka fronty z music_assistant.get_queue → jednoduchý slovník pro TV."""
+    media = item.get("media_item") or {}
+    artists = [a.get("name", "") for a in media.get("artists") or [] if a.get("name")]
+    artist = ", ".join(artists[:2]) + (" a další" if len(artists) > 2 else "")
+    album = media.get("album") or {}
+    image = media.get("image") or album.get("image") or ""
+    title = media.get("name") or item.get("name") or ""
+    if not artist and " - " in (item.get("name") or ""):
+        artist, title = item["name"].split(" - ", 1)
+    return {
+        "id": item.get("queue_item_id", ""),
+        "title": title,
+        "artist": artist,
+        "album": album.get("name", ""),
+        "image": image if isinstance(image, str) else "",
+        "duration": int(item.get("duration") or 0),
+        "uri": media.get("uri", ""),
+    }
+
+
+def same_track(uri_a: str, uri_b: str, title_a: str, artist_a: str, title_b: str, artist_b: str) -> bool:
+    """Je to stejná skladba? Podle URI, jinak podle názvu a interpreta."""
+    if uri_a and uri_b:
+        return uri_a == uri_b
+    return norm(title_a) == norm(title_b) and (
+        not artist_a or not artist_b or norm(artist_a) in norm(artist_b) or norm(artist_b) in norm(artist_a)
+    )
+
+
+def big_artwork(url: str, size: int = 600) -> str:
+    """Obal z iTunes (100x100bb) ve větším rozlišení pro TV."""
+    if not url:
+        return ""
+    return re.sub(r"/\d+x\d+(bb|cc|sr)?\.(jpg|png|webp)$", f"/{size}x{size}bb.jpg", url)
