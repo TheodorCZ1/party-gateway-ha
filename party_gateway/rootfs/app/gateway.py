@@ -32,7 +32,7 @@ import paho.mqtt.client as mqtt
 
 import matching as m
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 LOG = logging.getLogger("party_gateway")
 DATA = Path(os.environ.get("PG_DATA", "/data"))
 WEB_DIR = Path(__file__).parent / "web"
@@ -774,7 +774,7 @@ async def run_shairport(conf: str) -> None:
     while True:
         started = time.time()
         proc = await asyncio.create_subprocess_exec(
-            SPS_BIN, "-c", str(SPS_CONF), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+            SPS_BIN, "-v", "-c", str(SPS_CONF), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
         LOG.info("shairport-sync spuštěn (pid %s)", proc.pid)
         assert proc.stdout
@@ -784,6 +784,33 @@ async def run_shairport(conf: str) -> None:
         backoff = 2 if time.time() - started > 120 else min(backoff * 2, 60)
         LOG.warning("shairport-sync skončil (kód %s), nový start za %s s", code, backoff)
         await asyncio.sleep(backoff)
+
+
+async def mdns_self_check(cfg: Config, gw: "Gateway", delay: float = 12) -> None:
+    """Po startu ověří přes avahi-browse, jestli se „Party“ v síti ohlašuje (a co dalšího je vidět)."""
+    await asyncio.sleep(delay)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "avahi-browse", "-rpt", "_raop._tcp", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), 30)
+    except (OSError, asyncio.TimeoutError) as err:
+        LOG.warning("mDNS kontrola: avahi-browse nešel spustit (%s)", err)
+        return
+    text = out.decode("utf-8", errors="replace")
+    services = m.parse_avahi_browse(text)
+    if not services and text.strip():
+        LOG.warning("mDNS kontrola: avahi-browse hlásí: %s", text.strip()[:300])
+    names = sorted({f"{s['name'].split('@', 1)[-1]} ({s['address']})" for s in services})
+    LOG.info("mDNS kontrola: AirPlay (_raop._tcp) v síti: %s", ", ".join(names) or "nic")
+    ours = [s for s in services if s["name"].split("@", 1)[-1] == cfg.party_name]
+    if ours:
+        LOG.info("mDNS kontrola: „%s“ se ohlašuje na %s:%s ✓", cfg.party_name, ours[0]["address"], ours[0]["port"])
+        gw.store.last_event = f"AirPlay „{cfg.party_name}“ se ohlašuje v síti"
+    else:
+        LOG.warning("mDNS kontrola: „%s“ se v síti NEOHLAŠUJE", cfg.party_name)
+        gw.store.last_event = f"Chyba: AirPlay „{cfg.party_name}“ se v síti neohlašuje (viz log)"
+    gw.publish_state()
 
 
 def resolve_host(host: str) -> str:
@@ -840,6 +867,7 @@ async def main() -> None:
         tasks = [
             asyncio.create_task(pump(gw, bus)),
             asyncio.create_task(run_shairport(render_shairport_conf(cfg, mqtt_host, creds))),
+            asyncio.create_task(mdns_self_check(cfg, gw)),
         ]
         await stop.wait()
         for t in tasks:

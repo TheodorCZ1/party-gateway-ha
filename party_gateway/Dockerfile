@@ -14,7 +14,7 @@ RUN autoreconf -fi \
  && make DESTDIR=/out install
 
 FROM alpine:3.22
-RUN apk add --no-cache popt libconfig openssl avahi dbus mosquitto-libs soxr \
+RUN apk add --no-cache popt libconfig openssl avahi avahi-tools dbus mosquitto-libs soxr \
       ffmpeg-libavcodec ffmpeg-libavformat ffmpeg-libavutil ffmpeg-libswresample \
       python3 py3-aiohttp py3-paho-mqtt tzdata \
  && rm -f /etc/avahi/services/*

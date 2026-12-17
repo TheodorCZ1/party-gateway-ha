@@ -332,3 +332,32 @@ def rank_for_query(tracks: list, query: str) -> list:
         return 1 if any(v in title and v not in asked for v in _VARIANTS) else 0
 
     return sorted(tracks, key=penalty)
+
+
+def avahi_unescape(text: str) -> str:
+    """avahi-browse -p zapisuje zvláštní bajty jako \\DDD (desítkově); vrátí čitelný UTF-8 text."""
+    raw = bytearray()
+    i = 0
+    data = text.encode("utf-8", errors="replace")
+    while i < len(data):
+        if data[i:i + 1] == b"\\" and data[i + 1:i + 4].isdigit() and len(data[i + 1:i + 4]) == 3:
+            raw.append(int(data[i + 1:i + 4]))
+            i += 4
+        elif data[i:i + 1] == b"\\" and i + 1 < len(data):
+            raw.append(data[i + 1])
+            i += 2
+        else:
+            raw.append(data[i])
+            i += 1
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_avahi_browse(output: str) -> list[dict]:
+    """Řádky „=“ z `avahi-browse -rpt` → [{name, interface, address, port}]."""
+    found = []
+    for line in output.splitlines():
+        parts = line.split(";")
+        if len(parts) >= 9 and parts[0] == "=":
+            found.append({"interface": parts[1], "name": avahi_unescape(parts[3]),
+                          "address": parts[7], "port": parts[8]})
+    return found

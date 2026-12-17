@@ -443,3 +443,13 @@ def test_spotify_falls_back_to_embed(tmp_path):
     tracks = asyncio.run(r.from_url("https://open.spotify.com/track/57bg"))
     assert tracks[0].id == "111"
     assert seen[0][1].startswith("facebookexternalhit") and "/embed/track/57bg" in seen[-1][0]
+
+
+def test_avahi_browse_parsing():
+    out = ("+;eth0;IPv4;5CC1D7244FAC\\064\\240\\159\\142\\137\\032Party;_raop._tcp;local\n"
+           "=;eth0;IPv4;5CC1D7244FAC\\064\\240\\159\\142\\137\\032Party;_raop._tcp;local;party-gateway.local;"
+           "192.168.0.186;5100;\"md=0,1,2\"\n"
+           "=;eth0;IPv4;34363BBBE87D\\064Pro-Ject Jukebox E1;_raop._tcp;local;x.local;192.168.0.207;7000;\"\"\n")
+    found = m.parse_avahi_browse(out)
+    assert [f["name"] for f in found] == ["5CC1D7244FAC@🎉 Party", "34363BBBE87D@Pro-Ject Jukebox E1"]
+    assert found[0]["address"] == "192.168.0.186" and found[0]["port"] == "5100"
