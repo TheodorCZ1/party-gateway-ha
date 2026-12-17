@@ -1,0 +1,41 @@
+name: Party Gateway
+version: "0.1.0"
+slug: party_gateway
+description: Hosté posílají skladby ze svých aplikací (AirPlay nebo odkaz) do fronty Music Assistanta.
+url: https://github.com/OWNER/party-gateway-ha
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+host_network: true
+homeassistant_api: true
+services:
+  - mqtt:need
+options:
+  party_name: "🎉 Party"
+  target_players:
+    - media_player.pro_ject_jukebox_e1
+    - media_player.maxxo_soundbar
+  interface: end0
+  airplay_port: 5100
+  udp_port_base: 6101
+  web_port: 8099
+  max_requests_per_guest: 10
+  cooldown_seconds: 45
+  pause_guest_after_capture: true
+  storefront: cz
+  odesli_api_key: ""
+schema:
+  party_name: str
+  target_players:
+    - str
+  interface: str
+  airplay_port: port
+  udp_port_base: port
+  web_port: port
+  max_requests_per_guest: int(1,100)
+  cooldown_seconds: int(0,3600)
+  pause_guest_after_capture: bool
+  storefront: match(^[a-z]{2}$)
+  odesli_api_key: str?

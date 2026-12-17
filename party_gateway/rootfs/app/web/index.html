@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{{PARTY_NAME}}</title>
+<style>
+  :root { color-scheme: dark; --bg:#101014; --card:#1b1b22; --line:#2a2a33; --text:#f2f2f5; --muted:#9a9aa8; --accent:#ff4d8d; --ok:#3ccf7a; --bad:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:560px; margin:0 auto; padding:20px 16px 40px; }
+  h1 { font-size:28px; margin:8px 0 4px; }
+  p.sub { color:var(--muted); margin:0 0 18px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; margin-bottom:14px; }
+  label { display:block; font-size:13px; color:var(--muted); margin-bottom:6px; }
+  input { width:100%; padding:13px 12px; border-radius:10px; border:1px solid var(--line); background:#0c0c10; color:var(--text); font-size:16px; }
+  button { border:0; border-radius:10px; padding:12px 16px; font-size:16px; font-weight:600; background:var(--accent); color:#fff; cursor:pointer; }
+  button:disabled { opacity:.5; }
+  .row { display:flex; gap:8px; }
+  .row input { flex:1; }
+  .result { display:flex; align-items:center; gap:12px; padding:10px 0; border-top:1px solid var(--line); }
+  .result:first-child { border-top:0; }
+  .result img { width:52px; height:52px; border-radius:8px; object-fit:cover; background:#222; flex:none; }
+  .meta { flex:1; min-width:0; }
+  .meta b, .meta span { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .meta span { color:var(--muted); font-size:14px; }
+  .result button { padding:9px 12px; font-size:14px; }
+  #msg { padding:12px 14px; border-radius:10px; margin-bottom:14px; display:none; }
+  #msg.ok { display:block; background:rgba(60,207,122,.15); color:var(--ok); }
+  #msg.bad { display:block; background:rgba(255,107,107,.15); color:var(--bad); }
+  .hint { color:var(--muted); font-size:14px; }
+  .hint b { color:var(--text); }
+  #who { color:var(--muted); font-size:14px; margin-top:8px; }
+  #who a { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>{{PARTY_NAME}}</h1>
+  <p class="sub" id="state">Pošli skladbu do fronty.</p>
+
+  <div id="msg"></div>
+
+  <div class="card" id="nameCard" hidden>
+    <label for="name">Jak se jmenuješ?</label>
+    <div class="row">
+      <input id="name" maxlength="40" autocomplete="nickname" placeholder="Tvoje jméno">
+      <button id="saveName">Uložit</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <label for="q">Vlož odkaz na skladbu (Spotify, YouTube Music, Apple Music, Deezer, Tidal…) nebo napiš název</label>
+    <div class="row">
+      <input id="q" inputmode="search" enterkeyhint="search" placeholder="https://… nebo interpret a název">
+      <button id="go">Najít</button>
+    </div>
+    <div id="who"></div>
+  </div>
+
+  <div class="card" id="results" hidden></div>
+
+  <div class="card hint">
+    <b>Máš iPhone?</b> Pusť skladbu v jakékoli aplikaci a v AirPlay vyber <b>{{PARTY_NAME}}</b>.
+    Skladba se zařadí do fronty a tvoje přehrávání se pozastaví.<br><br>
+    <b>Android:</b> ve Spotify nebo YouTube Music dej u skladby Sdílet → Kopírovat odkaz a vlož ho sem.
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let name = localStorage.getItem("pg_name") || "";
+
+function show(text, ok) {
+  const el = $("msg");
+  el.textContent = text;
+  el.className = ok ? "ok" : "bad";
+  el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function renderWho(count, max) {
+  $("who").innerHTML = name
+    ? `Přidáváš jako <b>${escapeHtml(name)}</b> (${count ?? 0}/${max ?? "?"}) · <a href="#" id="rename">změnit</a>`
+    : "";
+  const r = $("rename");
+  if (r) r.onclick = (e) => { e.preventDefault(); $("nameCard").hidden = false; $("name").value = name; $("name").focus(); };
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function api(path, body) {
+  const res = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+  let data = {};
+  try { data = await res.json(); } catch (e) { data = { error: "Server neodpověděl." }; }
+  return data;
+}
+
+async function refresh() {
+  const s = await api("/api/status");
+  if (!name && s.name) { name = s.name; localStorage.setItem("pg_name", name); }
+  $("state").textContent = s.enabled ? "Pošli skladbu do fronty." : "Přidávání je teď pozastavené.";
+  $("nameCard").hidden = !!name;
+  renderWho(s.count, s.max);
+}
+
+$("saveName").onclick = () => {
+  const v = $("name").value.trim();
+  if (!v) return;
+  name = v; localStorage.setItem("pg_name", name);
+  $("nameCard").hidden = true;
+  refresh();
+};
+
+async function search() {
+  const q = $("q").value.trim();
+  if (!q) return;
+  $("go").disabled = true;
+  const data = await api("/api/lookup", { q });
+  $("go").disabled = false;
+  const box = $("results");
+  if (data.error) { box.hidden = true; show(data.error, false); return; }
+  if (!data.results || !data.results.length) { box.hidden = true; show("Nic jsem nenašel.", false); return; }
+  box.innerHTML = "";
+  for (const t of data.results) {
+    const row = document.createElement("div");
+    row.className = "result";
+    row.innerHTML = `<img alt="" src="${escapeHtml(t.artwork || "")}"><div class="meta"><b>${escapeHtml(t.title)}</b><span>${escapeHtml(t.artist)}</span></div>`;
+    const btn = document.createElement("button");
+    btn.textContent = "Přidat";
+    btn.onclick = () => add(t, btn);
+    row.appendChild(btn);
+    box.appendChild(row);
+  }
+  box.hidden = false;
+}
+
+async function add(t, btn) {
+  if (!name) { $("nameCard").hidden = false; $("name").focus(); show("Nejdřív napiš svoje jméno.", false); return; }
+  btn.disabled = true;
+  const data = await api("/api/request", { id: t.id, title: t.title, artist: t.artist, name });
+  show(data.message || data.error || "Chyba.", !!data.ok);
+  if (data.ok) { $("results").hidden = true; $("q").value = ""; renderWho(data.count, data.max); }
+  else btn.disabled = false;
+}
+
+$("go").onclick = search;
+$("q").addEventListener("keydown", (e) => { if (e.key === "Enter") search(); });
+refresh();
+</script>
+</body>
+</html>

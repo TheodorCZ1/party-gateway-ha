@@ -1,0 +1,283 @@
+"""Čisté pomocné funkce: normalizace textu, párování skladeb a rozbor odkazů."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from urllib.parse import parse_qs, urlparse
+
+_PAREN = re.compile(r"[\(\[].*?[\)\]]")
+_SUFFIX = re.compile(
+    r"\s+-\s+(\d{4}\s+)?(remaster(ed)?|live|radio edit|single version|mono|stereo|"
+    r"edit|version|mix|remix)\b.*$",
+    re.IGNORECASE,
+)
+_FEAT = re.compile(r"\s+(feat\.|ft\.|featuring)\s+.*$", re.IGNORECASE)
+_URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_APPLE_HOSTS = ("music.apple.com", "itunes.apple.com", "geo.itunes.apple.com")
+
+
+def norm(text: str | None) -> str:
+    """Malá písmena, bez diakritiky, bez závorek, přípon typu „Remastered“ a hostů (feat.)."""
+    s = unicodedata.normalize("NFKD", text or "")
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = _PAREN.sub(" ", s)
+    s = _SUFFIX.sub("", s)
+    s = _FEAT.sub("", s)
+    s = s.lower().replace("&", " and ")
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return " ".join(s.split())
+
+
+def _tokens(text: str) -> set[str]:
+    return set(text.split())
+
+
+def _jaccard(a: str, b: str) -> float:
+    ta, tb = _tokens(a), _tokens(b)
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+def _title_score(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    if a == b or a.replace(" ", "") == b.replace(" ", ""):
+        return 1.0
+    if a.startswith(b) or b.startswith(a):
+        return 0.85
+    return _jaccard(a, b)
+
+
+def _artist_score(a: str, b: str) -> float:
+    if not a:
+        return 0.5  # interpret neznáme
+    if not b:
+        return 0.0
+    if a == b or a.replace(" ", "") == b.replace(" ", ""):
+        return 1.0
+    if a in b or b in a:
+        return 0.8
+    return _jaccard(a, b)
+
+
+_VARIANTS = ("live", "karaoke", "instrumental", "remix", "acoustic", "cover", "tribute", "sped up", "slowed")
+
+
+def match_score(title: str, artist: str, cand_title: str, cand_artist: str) -> float:
+    """0–1: jak dobře kandidát z katalogu odpovídá skladbě z telefonu hosta."""
+    t = _title_score(norm(title), norm(cand_title))
+    a = _artist_score(norm(artist), norm(cand_artist))
+    score = 0.65 * t + 0.35 * a
+    # živé verze, karaoke apod. jen když je host opravdu poslal
+    asked, offered = (title or "").lower(), (cand_title or "").lower()
+    if any(v in offered and v not in asked for v in _VARIANTS):
+        score -= 0.1
+    return score
+
+
+def best_match(results: list[dict], title: str, artist: str, minimum: float = 0.6) -> dict | None:
+    """Vybere nejlepší kandidát (dict s klíči title, artist) nebo None."""
+    best, best_score = None, 0.0
+    for cand in results:
+        score = match_score(title, artist, cand.get("title", ""), cand.get("artist", ""))
+        if score > best_score:
+            best, best_score = cand, score
+    return best if best_score >= minimum else None
+
+
+def extract_url(text: str) -> str | None:
+    """První odkaz v textu (hosté často vloží i doprovodný text)."""
+    found = _URL.search(text or "")
+    return found.group(0).rstrip(".,);]") if found else None
+
+
+def apple_track_id_from_url(url: str) -> str | None:
+    """ID skladby z odkazu Apple Music, jinak None (alba, playlisty, jiné služby)."""
+    parsed = urlparse(url)
+    if parsed.netloc.lower() not in _APPLE_HOSTS:
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    query = parse_qs(parsed.query)
+    if len(parts) >= 3 and parts[1] == "album" and query.get("i", [""])[0].isdigit():
+        return query["i"][0]
+    if len(parts) >= 3 and parts[1] == "song":
+        item = parts[-1][2:] if parts[-1].startswith("id") else parts[-1]
+        return item if item.isdigit() else None
+    return None
+
+
+def parse_odesli(data: dict) -> dict:
+    """Z odpovědi song.link vrátí {apple_id, title, artist, artwork, kind}."""
+    entities = data.get("entitiesByUniqueId") or {}
+    source = entities.get(data.get("entityUniqueId") or "") or {}
+    links = data.get("linksByPlatform") or {}
+    apple = links.get("appleMusic") or links.get("itunes") or {}
+    uid = apple.get("entityUniqueId") or ""
+    apple_id = None
+    if uid.startswith("ITUNES_SONG::"):
+        apple_id = uid.split("::", 1)[1]
+    info = entities.get(uid) or source
+    return {
+        "apple_id": apple_id if apple_id and apple_id.isdigit() else None,
+        "title": info.get("title") or source.get("title") or "",
+        "artist": info.get("artistName") or source.get("artistName") or "",
+        "artwork": info.get("thumbnailUrl") or source.get("thumbnailUrl") or "",
+        "kind": source.get("type") or info.get("type") or "",
+    }
+
+
+def itunes_to_tracks(data: dict) -> list[dict]:
+    """Výsledky iTunes Search API → seznam skladeb."""
+    out = []
+    for item in data.get("results") or []:
+        if item.get("kind") != "song" or not item.get("trackId"):
+            continue
+        out.append(
+            {
+                "id": str(item["trackId"]),
+                "title": item.get("trackName", ""),
+                "artist": item.get("artistName", ""),
+                "album": item.get("collectionName", ""),
+                "artwork": item.get("artworkUrl100", ""),
+            }
+        )
+    return out
+
+
+def slug(text: str, limit: int = 40) -> str:
+    """Bezpečný kus ID pro MQTT topic a unique_id."""
+    s = unicodedata.normalize("NFKD", text or "")
+    s = "".join(c for c in s if not unicodedata.combining(c)).lower()
+    s = re.sub(r"[^a-z0-9]+", "_", s).strip("_")
+    return (s or "host")[:limit]
+
+
+def conf_string(value: str) -> str:
+    """Řetězec pro konfiguraci shairport-sync (libconfig)."""
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# ---------------------------------------------------------------- odkazy bez song.link
+
+_YT_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com")
+_META = re.compile(
+    r"<meta\s+[^>]*?(?:property|name)\s*=\s*[\"']([^\"']+)[\"'][^>]*?content\s*=\s*[\"']([^\"']*)[\"']"
+    r"|<meta\s+[^>]*?content\s*=\s*[\"']([^\"']*)[\"'][^>]*?(?:property|name)\s*=\s*[\"']([^\"']+)[\"']",
+    re.IGNORECASE,
+)
+_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+
+
+def classify_url(url: str) -> tuple[str, str]:
+    """Druh odkazu: apple / spotify / youtube / deezer / soundcloud / generic a k němu ID nebo URL."""
+    parsed = urlparse(url)
+    host = parsed.netloc.lower().split(":")[0]
+    parts = [p for p in parsed.path.split("/") if p]
+    query = parse_qs(parsed.query)
+    if (apple := apple_track_id_from_url(url)):
+        return "apple", apple
+    if host == "open.spotify.com" and "track" in parts:
+        idx = parts.index("track")
+        if idx + 1 < len(parts):
+            return "spotify", parts[idx + 1]
+    if host in _YT_HOSTS:
+        if query.get("v"):
+            return "youtube", query["v"][0]
+        if len(parts) >= 2 and parts[0] in ("shorts", "live"):
+            return "youtube", parts[1]
+    if host == "youtu.be" and parts:
+        return "youtube", parts[0]
+    if host.endswith("deezer.com") and "track" in parts:
+        idx = parts.index("track")
+        if idx + 1 < len(parts) and parts[idx + 1].isdigit():
+            return "deezer", parts[idx + 1]
+    if host in ("soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"):
+        return "soundcloud", url
+    return "generic", url
+
+
+def parse_meta(page: str) -> dict:
+    """Meta značky (og:*, music:*, twitter:*) a <title> ze stránky."""
+    meta: dict[str, str] = {}
+    for found in _META.finditer(page or ""):
+        key = (found.group(1) or found.group(4) or "").lower()
+        value = found.group(2) if found.group(1) else found.group(3)
+        if key and key not in meta:
+            meta[key] = html_unescape(value or "").strip()
+    title = _TITLE.search(page or "")
+    if title:
+        meta.setdefault("title", html_unescape(" ".join(title.group(1).split())))
+    return meta
+
+
+def html_unescape(text: str) -> str:
+    import html as _html
+
+    return _html.unescape(text)
+
+
+def spotify_from_meta(meta: dict) -> tuple[str, str]:
+    """Spotify: og:title = skladba, music:musician_description nebo og:description = „Interpret · Album · Song · Rok“."""
+    title = meta.get("og:title", "")
+    artist = meta.get("music:musician_description", "")
+    if not artist and " · " in meta.get("og:description", ""):
+        artist = meta["og:description"].split(" · ")[0]
+    if not title and (t := meta.get("title", "")):
+        found = re.match(r"^(.*?) - (?:song|Song).*? by (.*?) \| Spotify$", t)
+        if found:
+            title, artist = found.group(1), artist or found.group(2)
+    return title.strip(), artist.strip()
+
+
+_YT_NOISE = re.compile(
+    r"\s*[\(\[](official|oficiální|lyric|lyrics|audio|video|hd|hq|4k|visualizer|music video)[^\)\]]*[\)\]]",
+    re.IGNORECASE,
+)
+
+
+def youtube_from_oembed(data: dict) -> tuple[str, str]:
+    """YouTube / YouTube Music oEmbed: „Interpret - Název (Official Video)“, kanál „Interpret - Topic“."""
+    title = _YT_NOISE.sub("", data.get("title") or "").strip()
+    author = (data.get("author_name") or "").strip()
+    if author.endswith(" - Topic"):
+        return title, author[: -len(" - Topic")].strip()
+    if " - " in title:
+        artist, song = title.split(" - ", 1)
+        return song.strip(), artist.strip()
+    for suffix in ("VEVO", "Vevo", " Official", " - Official"):
+        if author.endswith(suffix):
+            author = author[: -len(suffix)].strip()
+    return title, author
+
+
+def soundcloud_from_oembed(data: dict) -> tuple[str, str]:
+    """SoundCloud oEmbed: title = „Skladba by Interpret“."""
+    title = data.get("title") or ""
+    artist = data.get("author_name") or ""
+    if " by " in title:
+        song, by = title.rsplit(" by ", 1)
+        return song.strip(), (by or artist).strip()
+    return title.strip(), artist.strip()
+
+
+def generic_from_meta(meta: dict) -> tuple[str, str]:
+    """Obecná stránka: og:title / music:musician* / první část og:description."""
+    title = meta.get("og:title") or meta.get("twitter:title") or meta.get("title", "")
+    artist = (
+        meta.get("music:musician_description")
+        or meta.get("music:musician")
+        or meta.get("twitter:audio:artist_name")
+        or ""
+    )
+    if artist.startswith("http"):
+        artist = ""
+    if not artist:
+        for sep in (" - ", " – ", " by "):
+            if sep in title:
+                left, right = title.split(sep, 1)
+                if sep == " by ":
+                    return left.strip(), right.strip()
+                return right.strip(), left.strip()
+    return title.strip(), artist.strip()
