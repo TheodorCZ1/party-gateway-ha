@@ -87,11 +87,37 @@ def test_conf_string_escapes():
 class FakeHA:
     def __init__(self, ok=True):
         self.calls = []
+        self.services = []
         self.ok = ok
+        self.player_state = "idle"
 
     async def enqueue(self, player, track):
         self.calls.append((player, track))
         return (True, "") if self.ok else (False, "chyba")
+
+    async def state(self, entity_id):
+        return {"entity_id": entity_id, "state": self.player_state}
+
+    async def states(self):
+        return STATES
+
+    async def call(self, domain, service, data):
+        self.services.append((domain, service, data))
+        return True
+
+
+STATES = [
+    {"entity_id": "media_player.pro_ject_jukebox_e1", "state": "idle",
+     "attributes": {"friendly_name": "Pro-Ject Jukebox E1", "mass_player_type": "player"}},
+    {"entity_id": "media_player.maxxo_soundbar", "state": "idle",
+     "attributes": {"friendly_name": "Maxxo Soundbar", "mass_player_type": "player"}},
+    {"entity_id": "media_player.party", "state": "idle",
+     "attributes": {"friendly_name": "🎉 Party", "mass_player_type": "player"}},
+    {"entity_id": "media_player.theo_appletv_4k_2", "state": "unavailable",
+     "attributes": {"friendly_name": "Theo - AppleTV 4K", "mass_player_type": "player"}},
+    {"entity_id": "media_player.obyvak_pro_ject_jukebox_e1", "state": "idle",
+     "attributes": {"friendly_name": "Pro-Ject Jukebox E1"}},
+]
 
 
 class FakeResolver:
@@ -128,11 +154,11 @@ class FakeBus:
 
 @pytest.fixture
 def gw(tmp_path):
-    cfg = g.Config(target_players=["media_player.pro_ject_jukebox_e1", "media_player.maxxo_soundbar"],
-                   cooldown_seconds=30, max_requests_per_guest=2)
+    cfg = g.Config(cooldown_seconds=30, max_requests_per_guest=2)
     store = g.Store(tmp_path / "state.json", cfg)
     gateway = g.Gateway(cfg, store, FakeHA(), FakeResolver())
     gateway.bus = FakeBus()
+    asyncio.run(gateway.refresh_players())
     return gateway
 
 
@@ -188,9 +214,9 @@ def test_failed_enqueue_does_not_count(gw):
 
 def test_commands_target_max_reset(gw):
     async def run():
-        await gw.on_command(["target"], "media_player.maxxo_soundbar")
+        await gw.on_command(["target"], "Maxxo Soundbar")
         assert gw.store.target == "media_player.maxxo_soundbar"
-        await gw.on_command(["target"], "media_player.neexistuje")
+        await gw.on_command(["target"], "Neexistuje")
         assert gw.store.target == "media_player.maxxo_soundbar"
         await gw.on_command(["max_per_guest"], "5.0")
         assert gw.store.max_per_guest == 5
@@ -198,7 +224,7 @@ def test_commands_target_max_reset(gw):
         await gw.submit(guest, g.Track("1", "A"))
         await gw.on_command(["reset"], "PRESS")
         assert guest.count == 0 and gw.store.recent == []
-        assert gw.bus.last("party_gateway/state/target") == "media_player.maxxo_soundbar"
+        assert gw.bus.last("party_gateway/state/target") == "Maxxo Soundbar"
 
     asyncio.run(run())
 
@@ -278,7 +304,7 @@ def test_discovery_and_guest_removal(gw):
         assert "homeassistant/select/party_gateway/target/config" in topics
         assert "homeassistant/switch/party_gateway/guest_web_a_allowed/config" in topics
         cfg = json.loads(gw.bus.last("homeassistant/select/party_gateway/target/config"))
-        assert cfg["options"] == gw.cfg.target_players
+        assert cfg["options"] == ["Maxxo Soundbar", "Pro-Ject Jukebox E1"]
         await gw.on_command(["guest", "web_a", "remove"], "PRESS")
         assert gw.bus.last("homeassistant/switch/party_gateway/guest_web_a_allowed/config") == ""
         assert "web_a" not in gw.store.guests
@@ -320,7 +346,7 @@ def test_web_flow(gw):
 
 
 def test_shairport_conf():
-    cfg = g.Config(party_name='🎉 "Party"')
+    cfg = g.Config(party_name='🎉 "Party"')  # noqa
     conf = g.render_shairport_conf(cfg, "172.30.32.1", {"port": 1883, "username": "addons", "password": "p\"w"})
     assert 'name = "🎉 \\"Party\\"";' in conf
     assert 'password = "p\\"w";' in conf
@@ -464,5 +490,56 @@ def test_airplay_from_ha_host_is_ignored(gw, monkeypatch):
         gw.on_airplay("artist", "AC/DC")
         await asyncio.sleep(2.7)
         assert gw.ha.calls == [] and gw.store.guests == {}
+
+    asyncio.run(run())
+
+
+def test_ma_players_and_host_names():
+    found = m.ma_players(STATES, exclude_names={"🎉 Party"})
+    assert found == {"media_player.maxxo_soundbar": "Maxxo Soundbar",
+                     "media_player.pro_ject_jukebox_e1": "Pro-Ject Jukebox E1"}
+    dup = m.ma_players([
+        {"entity_id": "media_player.a", "state": "idle", "attributes": {"friendly_name": "Obývák", "mass_player_type": "player"}},
+        {"entity_id": "media_player.b", "state": "idle", "attributes": {"friendly_name": "Obývák", "mass_player_type": "group"}},
+    ])
+    assert set(dup.values()) == {"Obývák (media_player.a)", "Obývák (media_player.b)"}
+    assert m.pretty_host("Theodors-iPhone.local") == "Theodors iPhone"
+    assert m.pretty_host("Annas-iPhone-2.local.") == "Annas iPhone"
+
+
+def test_default_target_and_autoplay(gw):
+    assert gw.store.target == "media_player.pro_ject_jukebox_e1"
+    assert gw.bus.last("party_gateway/state/target") == "Pro-Ject Jukebox E1"
+
+    async def run():
+        guest = gw.guest("web_a", "Anna", "Web")
+        await gw.submit(guest, g.Track("1", "A"))
+        assert gw.ha.services == [("media_player", "media_play", {"entity_id": "media_player.pro_ject_jukebox_e1"})]
+        gw.ha.player_state = "playing"
+        guest.last_at -= 31
+        await gw.submit(guest, g.Track("2", "B"))
+        gw.ha.player_state = "paused"
+        other = gw.guest("web_b", "Bára", "Web")
+        await gw.submit(other, g.Track("3", "C"))
+        assert len(gw.ha.services) == 1  # hraje nebo ručně pozastaveno → nespouštět
+        await gw.on_command(["autoplay"], "OFF")
+        gw.ha.player_state = "idle"
+        third = gw.guest("web_c", "Cyril", "Web")
+        await gw.submit(third, g.Track("4", "D"))
+        assert len(gw.ha.services) == 1 and gw.bus.last("party_gateway/state/autoplay") == "OFF"
+
+    asyncio.run(run())
+
+
+def test_airplay_guest_named_from_mdns(gw):
+    gw.names["192.168.2.37"] = "Theodors iPhone"
+
+    async def run():
+        gw.on_airplay("client_ip", "192.168.2.37")
+        gw.on_airplay("title", "Thunderstruck")
+        gw.on_airplay("artist", "AC/DC")
+        await asyncio.sleep(2.7)
+        guest = gw.store.guests["ap_192_168_2_37"]
+        assert guest.name == "Theodors iPhone"
 
     asyncio.run(run())

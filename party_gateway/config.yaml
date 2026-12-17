@@ -1,5 +1,5 @@
 name: Party Gateway
-version: "0.1.4"
+version: "0.2.0"
 slug: party_gateway
 description: Hosté posílají skladby ze svých aplikací (AirPlay nebo odkaz) do fronty Music Assistanta.
 url: https://github.com/TheodorCZ1/party-gateway-ha
@@ -14,9 +14,6 @@ services:
   - mqtt:need
 options:
   party_name: "🎉 Party"
-  target_players:
-    - media_player.pro_ject_jukebox_e1
-    - media_player.maxxo_soundbar
   interface: end0
   airplay_port: 5100
   udp_port_base: 6101
@@ -29,8 +26,6 @@ options:
   mdns_host_name: ""
 schema:
   party_name: str
-  target_players:
-    - str
   interface: str
   airplay_port: port
   udp_port_base: port

@@ -361,3 +361,36 @@ def parse_avahi_browse(output: str) -> list[dict]:
             found.append({"interface": parts[1], "name": avahi_unescape(parts[3]),
                           "address": parts[7], "port": parts[8]})
     return found
+
+
+def ma_players(states: list[dict], exclude_names: set[str] | None = None) -> dict[str, str]:
+    """Přehrávače Music Assistanta ze stavů HA → {entity_id: popisek pro výběr}.
+
+    MA entity mají atribut mass_player_type. Vynechá nedostupné a vlastní přijímač gateway."""
+    exclude = {n.strip().lower() for n in (exclude_names or set()) if n}
+    found: dict[str, str] = {}
+    for st in states or []:
+        eid = st.get("entity_id", "")
+        attrs = st.get("attributes") or {}
+        if not eid.startswith("media_player.") or "mass_player_type" not in attrs:
+            continue
+        if st.get("state") in ("unavailable", "unknown"):
+            continue
+        name = str(attrs.get("friendly_name") or eid).strip()
+        if name.lower() in exclude:
+            continue
+        found[eid] = name
+    # stejná jména rozlišit entitou, aby šel výběr přeložit zpět
+    counts: dict[str, int] = {}
+    for label in found.values():
+        counts[label] = counts.get(label, 0) + 1
+    return {e: (f"{n} ({e})" if counts[n] > 1 else n) for e, n in sorted(found.items(), key=lambda x: x[1].lower())}
+
+
+def pretty_host(host: str) -> str:
+    """mDNS jméno telefonu → čitelné jméno (Theodors-iPhone.local → Theodors iPhone)."""
+    name = (host or "").strip().rstrip(".")
+    if name.lower().endswith(".local"):
+        name = name[: -len(".local")]
+    name = re.sub(r"-\d+$", "", name)  # Annas-iPhone-2 → Annas-iPhone
+    return name.replace("-", " ").strip()

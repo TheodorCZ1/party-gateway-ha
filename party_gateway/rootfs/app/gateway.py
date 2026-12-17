@@ -32,7 +32,7 @@ import paho.mqtt.client as mqtt
 
 import matching as m
 
-VERSION = "0.1.4"
+VERSION = "0.2.0"
 LOG = logging.getLogger("party_gateway")
 DATA = Path(os.environ.get("PG_DATA", "/data"))
 WEB_DIR = Path(__file__).parent / "web"
@@ -48,6 +48,8 @@ ODESLI = "https://api.song.link/v1-alpha.1/links"
 ITUNES_SEARCH = "https://itunes.apple.com/search"
 ITUNES_LOOKUP = "https://itunes.apple.com/lookup"
 HTTP_TIMEOUT = aiohttp.ClientTimeout(total=15)
+DEFAULT_TARGET = "media_player.pro_ject_jukebox_e1"
+NOT_STARTED = ("idle", "off", "standby", "on", "unknown")
 CRAWLER_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
 BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
@@ -58,7 +60,6 @@ BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.
 @dataclass
 class Config:
     party_name: str = "🎉 Party"
-    target_players: list[str] = field(default_factory=lambda: ["media_player.pro_ject_jukebox_e1"])
     interface: str = "end0"
     airplay_port: int = 5100
     udp_port_base: int = 6101
@@ -73,11 +74,7 @@ class Config:
     @classmethod
     def load(cls, path: Path) -> "Config":
         raw = json.loads(path.read_text()) if path.exists() else {}
-        cfg = cls(**{k: v for k, v in raw.items() if k in cls.__dataclass_fields__})
-        cfg.target_players = [p.strip() for p in cfg.target_players if p and p.strip()]
-        if not cfg.target_players:
-            raise ValueError("target_players je prázdné")
-        return cfg
+        return cls(**{k: v for k, v in raw.items() if k in cls.__dataclass_fields__})
 
 
 @dataclass
@@ -114,7 +111,8 @@ class Store:
     def __init__(self, path: Path, cfg: Config):
         self.path = path
         self.enabled = True
-        self.target = cfg.target_players[0]
+        self.autoplay = True
+        self.target = DEFAULT_TARGET
         self.max_per_guest = cfg.max_requests_per_guest
         self.total = 0
         self.last_request = ""
@@ -126,6 +124,7 @@ class Store:
                 raw = json.loads(path.read_text())
                 self.enabled = raw.get("enabled", True)
                 self.target = raw.get("target", self.target)
+                self.autoplay = raw.get("autoplay", True)
                 self.max_per_guest = int(raw.get("max_per_guest", self.max_per_guest))
                 self.total = int(raw.get("total", 0))
                 self.last_request = raw.get("last_request", "")
@@ -133,13 +132,12 @@ class Store:
                 self.guests = {g["gid"]: Guest(**g) for g in raw.get("guests", [])}
             except (ValueError, TypeError, KeyError) as err:
                 LOG.warning("Stav se nepodařilo načíst (%s), začínám načisto", err)
-        if self.target not in cfg.target_players:
-            self.target = cfg.target_players[0]
 
     def save(self) -> None:
         data = {
             "enabled": self.enabled,
             "target": self.target,
+            "autoplay": self.autoplay,
             "max_per_guest": self.max_per_guest,
             "total": self.total,
             "last_request": self.last_request,
@@ -163,6 +161,26 @@ class HomeAssistant:
         async with self.session.get(f"{SUP}/services/mqtt", headers=self.headers, timeout=HTTP_TIMEOUT) as r:
             r.raise_for_status()
             return (await r.json())["data"]
+
+    async def states(self) -> list[dict]:
+        async with self.session.get(f"{SUP}/core/api/states", headers=self.headers, timeout=HTTP_TIMEOUT) as r:
+            r.raise_for_status()
+            return await r.json()
+
+    async def state(self, entity_id: str) -> dict | None:
+        async with self.session.get(
+            f"{SUP}/core/api/states/{entity_id}", headers=self.headers, timeout=HTTP_TIMEOUT
+        ) as r:
+            return await r.json() if r.status == 200 else None
+
+    async def call(self, domain: str, service: str, data: dict) -> bool:
+        async with self.session.post(
+            f"{SUP}/core/api/services/{domain}/{service}", headers=self.headers, json=data,
+            timeout=aiohttp.ClientTimeout(total=40),
+        ) as r:
+            if r.status != 200:
+                LOG.warning("%s.%s selhalo: HA %s %s", domain, service, r.status, (await r.text())[:200])
+            return r.status == 200
 
     async def enqueue(self, player: str, track: Track) -> tuple[bool, str]:
         """Zařadí skladbu na konec fronty. Když selže ID z Apple Music, zkusí hledání podle jména."""
@@ -415,6 +433,8 @@ class Gateway:
         self.ap: dict[str, str] = {}
         self.ap_captured: set[tuple[str, str]] = set()
         self.ap_task: asyncio.Task | None = None
+        self.players: dict[str, str] = {}  # entity_id → popisek ve výběru
+        self.names: dict[str, str] = {}  # IP → jméno telefonu z mDNS
 
     # -------- hosté
 
@@ -453,6 +473,7 @@ class Gateway:
         ok, err = await self.ha.enqueue(self.store.target, track)
         if not ok:
             return False, "Skladbu se nepodařilo zařadit do fronty."
+        await self._autoplay()
         guest.count += 1
         guest.last_at = time.time()
         guest.last_request = track.label()
@@ -463,6 +484,70 @@ class Gateway:
         self.store.save()
         self.publish_guest_state(guest)
         return True, f"Zařazeno: {track.label()}"
+
+    async def _autoplay(self) -> None:
+        """Když cílový reproduktor nehraje (a není ručně pozastavený), spustí frontu."""
+        if not self.store.autoplay:
+            return
+        try:
+            st = await self.ha.state(self.store.target)
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return
+        if st and st.get("state") in NOT_STARTED:
+            LOG.info("Spouštím přehrávání na %s (stav %s)", self.store.target, st.get("state"))
+            await self.ha.call("media_player", "media_play", {"entity_id": self.store.target})
+
+    # -------- přehrávače Music Assistanta
+
+    async def refresh_players(self) -> None:
+        """Najde přehrávače MA v HA (atribut mass_player_type) a nabídne je ve výběru podle jména."""
+        try:
+            states = await self.ha.states()
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
+            LOG.warning("Seznam přehrávačů se nepodařilo načíst: %s", err)
+            return
+        found = m.ma_players(states, exclude_names={self.cfg.party_name})
+        if not found:
+            return
+        if self.store.target not in found:
+            self.store.target = DEFAULT_TARGET if DEFAULT_TARGET in found else next(iter(found))
+            self.store.save()
+        if found != self.players:
+            self.players = found
+            LOG.info("Přehrávače MA: %s", ", ".join(found.values()))
+            if self.bus:
+                self._publish_select()
+        self.publish_state()
+
+    def _publish_select(self) -> None:
+        options = list(self.players.values()) or [self.store.target]
+        self._entity("select", "target", "Cílový přehrávač", self.device, f"{ROOT}_target", options=options,
+                     state_topic=f"{ROOT}/state/target", command_topic=f"{ROOT}/cmd/target", icon="mdi:speaker")
+
+    def target_label(self) -> str:
+        return self.players.get(self.store.target, self.store.target)
+
+    async def lookup_name(self, ip: str) -> str:
+        """Jméno telefonu podle IP přes mDNS (např. Theodors-iPhone.local → Theodors iPhone)."""
+        if not ip:
+            return ""
+        if ip in self.names:
+            return self.names[ip]
+        name = ""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "avahi-resolve-address", ip, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+            )
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), 4)
+                parts = out.decode("utf-8", errors="replace").split()
+                name = m.pretty_host(parts[1]) if len(parts) >= 2 else ""
+            except asyncio.TimeoutError:
+                proc.kill()
+        except OSError:
+            pass
+        self.names[ip] = name
+        return name
 
     # -------- AirPlay
 
@@ -508,8 +593,10 @@ class Gateway:
         if key in self.ap_captured:
             return
         self.ap_captured.add(key)
-        who = self.ap.get("client_device_id") or self.ap.get("client_name") or self.ap.get("client_ip") or "neznamy"
-        guest = self.guest("ap_" + m.slug(who, 30), self.ap.get("client_name") or "AirPlay host", "AirPlay")
+        ip = self.ap.get("client_ip", "")
+        who = self.ap.get("client_device_id") or self.ap.get("client_name") or ip or "neznamy"
+        name = self.ap.get("client_name") or await self.lookup_name(ip) or (f"AirPlay {ip}" if ip else "AirPlay host")
+        guest = self.guest("ap_" + m.slug(who, 30), name, "AirPlay")
         track = await self.resolver.from_metadata(title, artist) or Track(None, title, artist, self.ap.get("album", ""))
         await self.submit(guest, track)
         if self.cfg.pause_guest_after_capture and self.bus:
@@ -520,8 +607,15 @@ class Gateway:
     async def on_command(self, parts: list[str], payload: str) -> None:
         if parts == ["enabled"]:
             self.store.enabled = payload.upper() == "ON"
-        elif parts == ["target"] and payload in self.cfg.target_players:
-            self.store.target = payload
+        elif parts == ["target"]:
+            chosen = next((e for e, label in self.players.items() if label == payload), None)
+            if chosen is None and payload in self.players:
+                chosen = payload
+            if chosen is None:
+                return
+            self.store.target = chosen
+        elif parts == ["autoplay"]:
+            self.store.autoplay = payload.upper() == "ON"
         elif parts == ["max_per_guest"]:
             try:
                 self.store.max_per_guest = max(1, min(100, int(float(payload))))
@@ -576,11 +670,11 @@ class Gateway:
 
     def publish_discovery(self) -> None:
         d, st = self.device, f"{ROOT}/state"
-        options = list(self.cfg.target_players)
         self._entity("switch", "enabled", "Přijímat skladby", d, f"{ROOT}_enabled",
                      state_topic=f"{st}/enabled", command_topic=f"{ROOT}/cmd/enabled", icon="mdi:party-popper")
-        self._entity("select", "target", "Cílový přehrávač", d, f"{ROOT}_target", options=options,
-                     state_topic=f"{st}/target", command_topic=f"{ROOT}/cmd/target", icon="mdi:speaker")
+        self._publish_select()
+        self._entity("switch", "autoplay", "Automaticky spustit přehrávání", d, f"{ROOT}_autoplay",
+                     state_topic=f"{st}/autoplay", command_topic=f"{ROOT}/cmd/autoplay", icon="mdi:play-circle")
         self._entity("number", "max_per_guest", "Limit skladeb na hosta", d, f"{ROOT}_max_per_guest",
                      min=1, max=100, step=1, mode="box", state_topic=f"{st}/max_per_guest",
                      command_topic=f"{ROOT}/cmd/max_per_guest", icon="mdi:counter")
@@ -639,7 +733,8 @@ class Gateway:
             return
         st, s = f"{ROOT}/state", self.store
         self.bus.publish(f"{st}/enabled", "ON" if s.enabled else "OFF", retain=True)
-        self.bus.publish(f"{st}/target", s.target, retain=True)
+        self.bus.publish(f"{st}/target", self.target_label(), retain=True)
+        self.bus.publish(f"{st}/autoplay", "ON" if s.autoplay else "OFF", retain=True)
         self.bus.publish(f"{st}/max_per_guest", s.max_per_guest, retain=True)
         self.bus.publish(f"{st}/last_request", s.last_request[:250] or "—", retain=True)
         self.bus.publish(f"{st}/last_event", s.last_event[:250] or "—", retain=True)
@@ -822,6 +917,14 @@ async def mdns_self_check(cfg: Config, gw: "Gateway", delay: float = 12) -> None
     gw.publish_state()
 
 
+async def player_refresher(gw: "Gateway") -> None:
+    """Seznam přehrávačů MA pro výběr v HA: hned po startu a pak každé 2 minuty."""
+    await asyncio.sleep(3)
+    while True:
+        await gw.refresh_players()
+        await asyncio.sleep(120)
+
+
 def resolve_host(host: str) -> str:
     try:
         return socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
@@ -877,6 +980,7 @@ async def main() -> None:
             asyncio.create_task(pump(gw, bus)),
             asyncio.create_task(run_shairport(render_shairport_conf(cfg, mqtt_host, creds))),
             asyncio.create_task(mdns_self_check(cfg, gw)),
+            asyncio.create_task(player_refresher(gw)),
         ]
         await stop.wait()
         for t in tasks:
