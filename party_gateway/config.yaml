@@ -2,7 +2,7 @@ name: Party Gateway
 version: "0.1.0"
 slug: party_gateway
 description: Hosté posílají skladby ze svých aplikací (AirPlay nebo odkaz) do fronty Music Assistanta.
-url: https://github.com/OWNER/party-gateway-ha
+url: https://github.com/TheodorCZ1/party-gateway-ha
 arch:
   - aarch64
   - amd64
