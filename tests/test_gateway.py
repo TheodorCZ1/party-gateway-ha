@@ -453,3 +453,16 @@ def test_avahi_browse_parsing():
     found = m.parse_avahi_browse(out)
     assert [f["name"] for f in found] == ["5CC1D7244FAC@🎉 Party", "34363BBBE87D@Pro-Ject Jukebox E1"]
     assert found[0]["address"] == "192.168.0.186" and found[0]["port"] == "5100"
+
+
+def test_airplay_from_ha_host_is_ignored(gw, monkeypatch):
+    monkeypatch.setattr(g, "HOST_IP", "192.168.0.186")
+
+    async def run():
+        gw.on_airplay("client_ip", "192.168.0.186")
+        gw.on_airplay("title", "Thunderstruck")
+        gw.on_airplay("artist", "AC/DC")
+        await asyncio.sleep(2.7)
+        assert gw.ha.calls == [] and gw.store.guests == {}
+
+    asyncio.run(run())

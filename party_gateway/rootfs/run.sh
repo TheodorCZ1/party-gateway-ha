@@ -49,14 +49,17 @@ until avahi-daemon --check 2>/dev/null; do
   sleep 0.5
 done
 
-# Služba musí odkazovat na jméno, které v síti ohlašuje HA OS (jinak ji telefon nepřeloží na IP).
+# Vlastní jméno ohlásíme jen jako adresu (A) BEZ zpětného PTR záznamu (-R): zpětný záznam
+# pro IP HA už ohlašuje jiná aplikace (Homebridge) a dva různé by se pohádaly.
 HOSTNAME_MDNS=$(opt mdns_host_name)
-if [ -z "$HOSTNAME_MDNS" ] && [ -n "$IP4" ]; then
-  HOSTNAME_MDNS=$(timeout 10 avahi-resolve-address "$IP4" 2>/dev/null | awk '{print $2}' | head -n1 | sed 's/\.local\.\{0,1\}$//')
+HOSTNAME_MDNS=${HOSTNAME_MDNS:-party-gateway}
+avahi-set-host-name "$HOSTNAME_MDNS" 2>/dev/null || true
+if [ -n "$IP4" ]; then
+  avahi-publish -a -R "$HOSTNAME_MDNS.local" "$IP4" &
+  sleep 2
 fi
-HOSTNAME_MDNS=${HOSTNAME_MDNS:-homeassistant}
-avahi-set-host-name "$HOSTNAME_MDNS" || echo "avahi: jméno $HOSTNAME_MDNS nešlo nastavit"
 RESOLVED=$(timeout 10 avahi-resolve-host-name -4 "$HOSTNAME_MDNS.local" 2>/dev/null | awk '{print $2}')
 echo "avahi: služby odkazují na $HOSTNAME_MDNS.local → ${RESOLVED:-NEPŘELOŽENO}"
+export PG_HOST_IP="$IP4"
 
 exec python3 -u /app/gateway.py

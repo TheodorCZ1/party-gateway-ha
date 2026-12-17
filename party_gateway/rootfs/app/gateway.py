@@ -32,13 +32,14 @@ import paho.mqtt.client as mqtt
 
 import matching as m
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 LOG = logging.getLogger("party_gateway")
 DATA = Path(os.environ.get("PG_DATA", "/data"))
 WEB_DIR = Path(__file__).parent / "web"
 SUP = os.environ.get("PG_SUPERVISOR", "http://supervisor")
 TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 SPS_BIN = os.environ.get("PG_SHAIRPORT", "shairport-sync")
+HOST_IP = os.environ.get("PG_HOST_IP", "")
 SPS_CONF = Path(os.environ.get("PG_SHAIRPORT_CONF", "/tmp/shairport-sync.conf"))
 ROOT = "party_gateway"
 SPS = f"{ROOT}/airplay"
@@ -495,6 +496,13 @@ class Gateway:
         await asyncio.sleep(delay)  # počkat, až dorazí název i interpret
         title, artist = self.ap.get("title", ""), self.ap.get("artist", "")
         if not title:
+            return
+        if HOST_IP and self.ap.get("client_ip") == HOST_IP:
+            # hraje sem Music Assistant (nebo jiná aplikace na HA) – nezachytávat, jinak smyčka
+            if (m.norm(title), m.norm(artist)) not in self.ap_captured:
+                self.ap_captured.add((m.norm(title), m.norm(artist)))
+                LOG.warning("Ignoruji AirPlay z HA (%s): %s – %s. V MA nepoužívej „%s“ jako reproduktor.",
+                            HOST_IP, artist, title, self.cfg.party_name)
             return
         key = (m.norm(title), m.norm(artist))
         if key in self.ap_captured:
