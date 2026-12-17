@@ -32,7 +32,7 @@ import paho.mqtt.client as mqtt
 
 import matching as m
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 LOG = logging.getLogger("party_gateway")
 DATA = Path(os.environ.get("PG_DATA", "/data"))
 WEB_DIR = Path(__file__).parent / "web"
@@ -67,6 +67,7 @@ class Config:
     pause_guest_after_capture: bool = True
     storefront: str = "cz"
     odesli_api_key: str = ""
+    mdns_host_name: str = ""
 
     @classmethod
     def load(cls, path: Path) -> "Config":
